@@ -116,9 +116,12 @@ int k_media_format_version = -1;
 int k_sectors_vol0 = -1;
 int k_sectors_vol1 = -1;
 int k_sectors_dumped = 0;
+int k_full_stage = 0;
+unsigned int k_full_part1_sectors = 0;
 int k_test = -1;
 
 unsigned int k_crc32 = -1;
+unsigned int k_full_crc32 = 0;
 
 char k_spock[4] = "", k_lpnver[16] = "", k_umdfw[32] = "", k_umdpid[32] = "", k_umdvid[32] = "";
 
@@ -910,11 +913,17 @@ void PatchSpock9() {
   flag_patch_spock9 = DONE;
 }
 
+static void FullDumpAbort() {
+  if( k_full_stage == 2 ) k_tbl->KernelIORemove(k_temptarget);
+  k_full_stage = 0;
+}
+
 void DumpDisc() {
   flag_dump_umd = INPROGRESS;
   
   int ret;   
   AtaParams ata_params;
+  int full_stage = k_full_stage;
   
   _sceSysregAtaBusClockEnable(); // init spock
   _sceAtaDriveReset(); // reset
@@ -932,6 +941,7 @@ void DumpDisc() {
     #ifdef DEBUG
     sprintf(debugbuffer2, "sceUmdManGetIntrStateFlag = 0x%08x", ret); 
     #endif
+    FullDumpAbort();
     flag_dump_umd = ERROR;
     k_error = ret;
     return; //goto IdleLoop;
@@ -943,6 +953,7 @@ void DumpDisc() {
 
   unsigned int ENDSECTOR = (k_media_format_version ? (k_first_lba ? k_sectors : k_sectors_vol0) : k_sectors); // we dump-loop up to this sector
   if( ENDSECTOR <= 0 ) { // error
+    FullDumpAbort();
     flag_dump_umd = ERROR;
     k_error = -1;
     return; //goto IdleLoop;
@@ -953,7 +964,7 @@ void DumpDisc() {
   #ifdef DEBUG
   //sprintf(debugbuffer1, "ENDSECTOR = 0x%X", ENDSECTOR);
   #endif
-  if( PVD_SIZE > 0 && *(int*)&k_pvd[0] == 0x30444301) { // check valid PVD (also so that UMDT-99813 dumping still works - because its NOT adjusted)
+  if( full_stage != 1 && PVD_SIZE > 0 && *(int*)&k_pvd[0] == 0x30444301) { // check valid PVD (also so that UMDT-99813 dumping still works - because its NOT adjusted)
     int SIZE = (k_media_format_version ? (k_first_lba ? k_sectors_vol1 : k_sectors_vol0) : k_sectors);
     #ifdef DEBUG
     //sprintf(debugbuffer2, "PVD_SIZE = 0x%08X     SIZE = 0x%08X", PVD_SIZE, SIZE); 
@@ -971,30 +982,45 @@ void DumpDisc() {
   memset(&ata_params, 0, sizeof(AtaParams));
   ata_params.len = 4;
   
-  sprintf(k_target, "%s%s%s.iso", k_targetpath, k_targetname, k_media_format_version ? (k_first_lba ? "_vol1" : "_vol0") : "");
-  sprintf(k_temptarget, "%s%s.part", k_targetpath, "UMD9660"); // will be renamed on success
-  
-  k_tbl->KernelIORemove(k_target); // existing .iso
-  k_tbl->KernelIORemove(k_temptarget); // .part file (just to be save)
+  if( full_stage == 2 ) { // continue in the .part file of stage 1
+    if( k_first_lba <= 0 || (u32)k_first_lba != k_full_part1_sectors ) {
+      FullDumpAbort();
+      flag_dump_umd = ERROR;
+      k_error = -3;
+      return; //goto IdleLoop;
+    }
+  } else {
+    if( full_stage == 1 ) // Redump Dump has no suffix
+      sprintf(k_target, "%s%s.iso", k_targetpath, k_targetname);
+    else 
+      sprintf(k_target, "%s%s%s.iso", k_targetpath, k_targetname, k_media_format_version ? (k_first_lba ? "_vol1" : "_vol0") : "");
+    sprintf(k_temptarget, "%s%s.part", k_targetpath, "UMD9660"); // will be renamed on success
+    
+    k_tbl->KernelIORemove(k_target); // existing .iso
+    k_tbl->KernelIORemove(k_temptarget); // .part file (just to be save)
+  }
   
   k_tbl->KernelIOMkdir("ms0:/ISO", 0777); // if not there yet
   k_tbl->KernelIOMkdir("ms0:/ISO/VIDEO", 0777); // if not there yet
   
   
-  SceUID fd = k_tbl->KernelIOOpen(k_temptarget, PSP_O_CREAT | PSP_O_WRONLY | PSP_O_TRUNC, 0777); // todo name
+  SceUID fd = (full_stage == 2) ? k_tbl->KernelIOOpen(k_temptarget, PSP_O_WRONLY | PSP_O_APPEND, 0777) 
+                                : k_tbl->KernelIOOpen(k_temptarget, PSP_O_CREAT | PSP_O_WRONLY | PSP_O_TRUNC, 0777); // todo name
   if (fd < 0) {
+    FullDumpAbort();
     flag_dump_umd = ERROR;
     k_error = fd;
     return; //goto IdleLoop;
   }
   
   crc32_ctx ctx;
-  crc32_init(&ctx);
+  if( full_stage == 2 ) ctx.value = k_full_crc32; // continue running CRC
+  else crc32_init(&ctx);
    
   int mode = 0b010; // bit 0 enables xfer0, bit 1 enables xfer1, bit 2 enables xfer2
   u32 lba = 0;
   u32 steps = 1;
-  k_sectors_dumped = 0;
+  k_sectors_dumped = (full_stage == 2) ? k_full_part1_sectors : 0; // progress of a full dump covers both partitions
 
   for (lba = k_first_lba; lba < ENDSECTOR; ) { // lba+=4
     steps = 1; // only one sector 
@@ -1022,6 +1048,7 @@ void DumpDisc() {
     if( flag_dump_umd == ABORT || flag_dump_umd == ERROR ) {
       k_tbl->KernelIOClose(fd);
       k_tbl->KernelIORemove(k_temptarget); // delete .part file
+      k_full_stage = 0;
       if( flag_dump_umd == ABORT ) k_error = 0; // user aborted (by pressing back)
       if( flag_dump_umd == ERROR ) k_error = -2; // app aborted (eg. memory stick ejected)
       return; //goto IdleLoop;
@@ -1048,6 +1075,7 @@ void DumpDisc() {
          flag_dump_umd = ERROR;
          k_tbl->KernelIOClose(fd);
          k_tbl->KernelIORemove(k_temptarget); // delete .part file
+         k_full_stage = 0;
          k_error = ret;
          return; //goto IdleLoop;
       }
@@ -1066,6 +1094,15 @@ void DumpDisc() {
     lba += steps;
   }
   k_tbl->KernelIOClose(fd);
+  
+  if( full_stage == 1 ) {
+    k_full_crc32 = ctx.value;
+    k_full_part1_sectors = ENDSECTOR;
+    k_full_stage = 2;
+    flag_dump_umd = DONE;
+    return;
+  }
+  
   k_crc32 = crc32_final(&ctx);
   
   /// set file timestamp(s)    TODO timezone?!
@@ -1125,11 +1162,13 @@ void DumpDisc() {
       #ifdef DEBUG
       sprintf(debugbuffer3, "renaming failed twice 0x%08x", ret); 
       #endif
+      k_full_stage = 0;
       flag_dump_umd = ERROR;
       k_error = ret;
       return; //goto IdleLoop;
     }
   }
+  k_full_stage = 0;
   
   /// unpatch dumping second partition
   if( k_media_format_version && k_first_lba ) // repair
