@@ -758,11 +758,11 @@ void DumpMenu_Swap() {
    
    // vlfGuiMessageDialog("Now open and close the UMD Drive!", VLF_MD_TYPE_NORMAL|VLF_MD_BUTTONS_NONE); // stopped working, why?
    
-   if( k_full_stage == 2 ) { // full dump in progress
+   /* if( k_full_stage == 2 ) { // full dump in progress
       vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y-55, "SYSTEM volume done!\r\nNext is the USER volume..");
       vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
       vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
-   }
+   } */
    
    vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y, "Please open and close the UMD Drive!");
    vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
@@ -785,7 +785,7 @@ void DumpMenu_Check() {
    char targetfile[512] = "";
    sprintf(targetfile, "%s%s%s.iso", k_targetpath, k_targetname, DUMP_SUFFIX);
       
-   // TODO these should be vlfGuiMessageDialog(s) but they no worky
+   // these could be vlfGuiMessageDialog(s)
    
    /// ERROR - WRONG REGION
    if( 0 ) { 
@@ -1181,7 +1181,7 @@ void DumpMenu_PreservationInfo() {
       "UMDTool reads SYSTEM first, then USER.",
       "Open and close the UMD drive when prompted.",
       "",
-      "Save PFI, MKI and the log separately if needed!"
+      "Save PFI, MKI and the log separately if needed."
    };
 
    vlf_texts[0] = vlfGuiAddText(480/2, 50, "Full Disc Dump (Preservation Mode)");
@@ -2970,6 +2970,7 @@ int app_main(int argc, char *argv[]) {
          ret = pspXploitDoKernelExploit();
          if(ret == 0) {
             pspXploitExecuteKernel((u32)k_main); // kernel.c
+            pspXploitCloseP5(); // this missing before was responsible for suspend and vlfGuiMessageDialog not working because the savedialog was still open
          } // else return -1; // use ErrorExitScreen instead
       } // else return -1; // use ErrorExitScreen instead
    
