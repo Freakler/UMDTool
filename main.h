@@ -36,8 +36,8 @@ enum {
    MENU_MAIN,
    MENU_DUMP,
    MENU_DUMP_CHECK,
-   MENU_DUMP_PART1_SWAP,
-   MENU_DUMP_PART2_SWAP, // 4
+   MENU_DUMP_SYSTEM_SWAP,
+   MENU_DUMP_USER_SWAP, // 4
    MENU_DUMP_MKI,
    MENU_DUMP_PFI,
    MENU_DUMP_SPOCK,
@@ -50,7 +50,9 @@ enum {
    MENU_DKI,
    MENU_PFI,
    MENU_DI,
-   MENU_USB
+   MENU_USB,
+   MENU_DUMP_PRESERVATION_INFO,
+   MENU_DUMP_SUCCESS
 };
 
 #define SwapEndian32(data)   \
@@ -106,6 +108,10 @@ int OnDumpSuccess(int enter);
 int OnDumpAborted(int enter);
 int OnDumpFailed(int enter);
 
+void PrepareDumpLog(const char *elapsed_time);
+int OnSaveDumpLog(void *param);
+
+int OnMediaShowMore(void *param);
 
 #define TEXTSIZE_SMALL 0.65f
 
@@ -133,12 +139,14 @@ VlfText vlf_text_id = NULL;
 VlfText vlf_text_ver = NULL; 
 VlfText vlf_text_media = NULL; 
 VlfText vlf_text_region = NULL;
-VlfText vlf_text_partition = NULL;
+VlfText vlf_text_volume = NULL;
 VlfText vlf_text_watermark = NULL;
 VlfText vlf_text_description = NULL;
 
 VlfText vlf_progresstext = NULL;
 VlfText vlf_progresspercent = NULL;
+
+VlfText save_log_status;
 
 VlfProgressBar vlf_progressbar = NULL;
 VlfShadowedPicture left = NULL;

@@ -10,7 +10,7 @@ Unlike all previous dumping tools this one approaches the UMD on a lower level. 
 <img src="https://github.com/Freakler/UMDTool/blob/master/pic/umdtool_003.png" width="235"></td>
 </tr></table><br />
 
-With UMDTool it is now possible to dump WHATEVER disc from Homebrew-mode including movies AND their previously undumpable update partition! Other tools as well as USB-dumping is still totally fine to use _(when supporting the disc of course)_ and should create the same hashes / backups!
+With UMDTool it is now possible to dump WHATEVER disc from one App including movies AND their previously undumpable SYSTEM volume! Other tools as well as USB-dumping is still totally fine to use _(when supporting the disc of course)_ and should create the same hashes / backups!
 > [!NOTE]
 > - Games will be dumped to **ms0:/ISO** and Media discs to **ms0:/ISO/VIDEO** automatically
 > - Dumping region locked UMDs (even with ARK's fake-region feature) is currently not possible
@@ -18,18 +18,19 @@ With UMDTool it is now possible to dump WHATEVER disc from Homebrew-mode includi
 
 
 ### Some UMD trivia
-A UMD can be seperated into multiple parts which we historically refer to as the _"Game-"_ and _"Media partition"_. While its not technically a partition there are basically two ISO9660 images where either one is loaded, decrypted and usable at a time.<br>
-The most prominent example can be seen with Movies where a firmware update is also present on the disc. Here the update files are located on the first partition while the actual movie data is found on a second one.
-Since firmware updates are technically games and are loaded in a special way, they probably need to be on the Game partition to work. Which also means games and updates files are always on the same partition.
+A UMD can contain two independent ISO9660 volumes, **SYSTEM** and **USER**. The PSP mounts one volume at a time.<br>
+A common example is a movie UMD with a firmware update. The update files are in the SYSTEM volume and the movie data is in the USER volume.
+
+**Full Disc (Preservation Mode)** saves both volumes of a multi-volume UMD as one ISO for archival use. To use an individual volume, dump it separately. You can save the PFI and MKI from the Dump Options menu, and a logfile on the success screen.
 
 <img src="https://github.com/Freakler/UMDTool/blob/master/pic/view.png">
 
-> Why are there empty null-byte files inside the dumps on these special multi-partition discs?
+> Why are there empty null-byte files inside the dumps on these multi-volume discs?
 
 This has to do with how things are displayed in the VSH. The PSP needs ICON0.PNG, PIC1.PNG etc but most importantly the PARAM.SFO file which holds all info needed. 
-Now the Media partition is loaded inside the VSH which is also why you can HOME-out, navigate the XMB and return to your movie for example. 
-In this instance it also needs to know the details about the update which is located on the inactive other not-loaded partition. So there simply is a copy of the XMB assets like the PNGs and the PARAM.SFO! Everything else is either not present or empty.
-Then once you start the Game or Update from XMB it loads the other partition. 
+With the USER volume mounted, you can press HOME, navigate the XMB and return to your movie.
+The XMB still needs assets for the update on the SYSTEM volume. The USER volume can contain copies of the PNGs and PARAM.SFO, along with empty entries.
+When you start the game or update from the XMB, the PSP switches to the SYSTEM volume.
 <br><br>
 
 ### Media/Device Key Index

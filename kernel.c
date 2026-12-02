@@ -117,7 +117,7 @@ int k_sectors_vol0 = -1;
 int k_sectors_vol1 = -1;
 int k_sectors_dumped = 0;
 int k_full_stage = 0;
-unsigned int k_full_part1_sectors = 0;
+unsigned int k_full_system_sectors = 0;
 int k_test = -1;
 
 unsigned int k_crc32 = -1;
@@ -522,7 +522,7 @@ void GetDiscInfo() {
    }
   
    /// media format
-   k_media_format_version = _sceUmdManGetFmtVersion(); // 0 = One Partition, 1 = Two Partitions, -1 uninit
+   k_media_format_version = _sceUmdManGetFmtVersion(); // 0 = one volume, 1 = two volumes, -1 uninit
    #ifdef DEBUG
    //sprintf(debugbuffer3, "MEDIA FORMAT VERSION = 0x%08x", k_media_format_version);
    #endif
@@ -530,13 +530,13 @@ void GetDiscInfo() {
    /// total sectors
    unsigned char b_cap[8] = {0};
    ret = _sceUmdExecReadCapacityCmd(0x25, _sceUmdManGetUmdDrive(0), 8, b_cap);
-   k_sectors = _ES32(*(unsigned int*)&b_cap);
+   k_sectors = _ES32(*(unsigned int*)&b_cap); // UMDT-99813 reports 0xD8180 sectors (dual-layer PTP, 0x6C0C0 per layer).
    #ifdef DEBUG
    //sprintf(debugbuffer3, "_sceUmdExecReadCapacityCmd = 0x%08x", ret); 
    #endif
   
-   /// first LBA (for mounted partition)
-   k_first_lba = _get_first_lba_of_volume(); // 0 for first Partition
+   /// first LBA (for mounted volume)
+   k_first_lba = _get_first_lba_of_volume(); // 0 for the first volume
    #ifdef DEBUG
    //sprintf(debugbuffer3, "k_first_lba = 0x%08x\n", k_first_lba);
    #endif
@@ -772,7 +772,7 @@ void ReadMki() {
    if( MKI != NULL ) { 
       #ifdef DEBUG
       //sprintf(debugbuffer2, "ERR _sceUmdManSPKGetMKI 0x%08X", ret); 
-      //sprintf(debugbuffer3, "MKI Entries %d, Partitions %d", MKI[0xC], MKI[0x2]+1); 
+      //sprintf(debugbuffer3, "MKI Entries %d, Volumes %d", MKI[0xC], MKI[0x2]+1);
       #endif
     
       /** format_ver ***************
@@ -792,8 +792,8 @@ void ReadMki() {
       memcpy(&k_MKI, MKI, sizeof(k_MKI)); // copy to my array for use in menu
     
     
-      /// Multi-Partition stuff
-      if( k_MKI[0x2] /* k_media_format_version */  ) { // two partitions
+      /// Multi-volume layout
+      if( k_MKI[0x2] /* k_media_format_version */  ) { // two volumes
         int offset = 0x10 + k_MKI[0xC] * 0x18 + 0x10; // skip header + skip Entries + skip key 
         k_sectors_vol0 = *(int*)&k_MKI[offset];
         k_sectors_vol1 = k_sectors - k_sectors_vol0;
@@ -959,7 +959,9 @@ void DumpDisc() {
     return; //goto IdleLoop;
   }
   
-  /// adjust ENDSECTOR if its not matching PVD size (this is for example always the case for movies with firmware updates. There the "game" partition is (always?) 0x5400 aka 42 MB although PVD and thus ISO is actually smaller AND additionally could be not divisible by 4! like 0x50C9) 
+  /// The PVD can declare fewer sectors than the volume extent.
+  /// Sony's professional generator defaults to a 0x5400-sector SYSTEM reservation with updater preparation.
+  /// Preserve the entire reported SYSTEM extent in the first stage of a full-disc dump.
   int PVD_SIZE = *(int*)&k_pvd[0x50];
   #ifdef DEBUG
   //sprintf(debugbuffer1, "ENDSECTOR = 0x%X", ENDSECTOR);
@@ -983,14 +985,14 @@ void DumpDisc() {
   ata_params.len = 4;
   
   if( full_stage == 2 ) { // continue in the .part file of stage 1
-    if( k_first_lba <= 0 || (u32)k_first_lba != k_full_part1_sectors ) {
+    if( k_first_lba <= 0 || (u32)k_first_lba != k_full_system_sectors ) {
       FullDumpAbort();
       flag_dump_umd = ERROR;
       k_error = -3;
       return; //goto IdleLoop;
     }
   } else {
-    if( full_stage == 1 ) // Redump Dump has no suffix
+    if( full_stage == 1 ) // full-disc preservation uses no volume suffix
       sprintf(k_target, "%s%s.iso", k_targetpath, k_targetname);
     else 
       sprintf(k_target, "%s%s%s.iso", k_targetpath, k_targetname, k_media_format_version ? (k_first_lba ? "_vol1" : "_vol0") : "");
@@ -1020,7 +1022,7 @@ void DumpDisc() {
   int mode = 0b010; // bit 0 enables xfer0, bit 1 enables xfer1, bit 2 enables xfer2
   u32 lba = 0;
   u32 steps = 1;
-  k_sectors_dumped = (full_stage == 2) ? k_full_part1_sectors : 0; // progress of a full dump covers both partitions
+  k_sectors_dumped = (full_stage == 2) ? k_full_system_sectors : 0; // progress of a full dump covers both volumes
 
   for (lba = k_first_lba; lba < ENDSECTOR; ) { // lba+=4
     steps = 1; // only one sector 
@@ -1097,7 +1099,7 @@ void DumpDisc() {
   
   if( full_stage == 1 ) {
     k_full_crc32 = ctx.value;
-    k_full_part1_sectors = ENDSECTOR;
+    k_full_system_sectors = ENDSECTOR;
     k_full_stage = 2;
     flag_dump_umd = DONE;
     return;
@@ -1170,7 +1172,7 @@ void DumpDisc() {
   }
   k_full_stage = 0;
   
-  /// unpatch dumping second partition
+  /// restore drive state after dumping the USER volume
   if( k_media_format_version && k_first_lba ) // repair
     flag_patch_spock9 = UNPATCH;
   

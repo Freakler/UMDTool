@@ -13,7 +13,7 @@ LIBS = -lvlf -lpng -lz -lm -lpspgum -lpspgu -lpspexploit -lpsprtc -lpspumd -lgcc
 PSP_FW_VERSION = 100
 
 EXTRA_TARGETS = EBOOT.PBP
-PSP_EBOOT_TITLE = UMDTool v1.00
+PSP_EBOOT_TITLE = UMDTool v1.01
 PSP_EBOOT_ICON = res/icon0.png
 BUILD_PRX = 1
 PSP_LARGE_MEMORY = 1
