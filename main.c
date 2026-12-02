@@ -90,6 +90,9 @@ static char dump_log_path[1024];
 static char dump_log_text[2048];
 static int dump_log_length;
 static u64 dump_started_at;
+extern volatile int umd_suspending;
+extern volatile unsigned int umd_resume_generation;
+volatile unsigned int umd_resume_request, umd_resume_done;
 static VlfShadowedPicture triangle_action_icon;
 static int (*triangle_action_handler)(void *);
 
@@ -1623,7 +1626,7 @@ void PrepareDumpLog(const char *elapsed_time) {
       len += sprintf(text + len, " Disc MediaType: 0x%X\r\n", (unsigned int)k_media);
       len += sprintf(text + len, " Disc RegionId: 0x%X\r\n", (unsigned int)k_region);
       if (k_media_format_version == 1 && k_sectors_vol0 > 0)
-         len += sprintf(text + len, " USER Start Sector: 0x%X\r\n", (unsigned int)k_sectors_vol0);
+         len += sprintf(text + len, " Volume Transition: 0x%X\r\n", (unsigned int)k_sectors_vol0);
       len += AppendMkiRegions(text + len, "Game", 0x00);
       len += AppendMkiRegions(text + len, "Movie", 0x20);
       len += AppendMkiRegions(text + len, "Audio", 0x10);
@@ -1966,7 +1969,7 @@ void MKI(int page) { // Media Key Index
       
      /// Extra Info (when Format Version > 0)
      if( k_media_format_version ) { // two volumes
-       vlf_texts[++t] = (VlfText)vlfGuiAddText(480/2 - 8, y+=20, "USER Start Sector");
+       vlf_texts[++t] = (VlfText)vlfGuiAddText(480/2 - 8, y+=20, "Volume Transition");
        vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
        vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_RIGHT);
         
@@ -2633,7 +2636,10 @@ int OnDumpFailed(int enter) {
    return VLF_EV_RET_NOTHING;
 }
 
-int OnBackToDumpMenu(int enter) { 
+int OnBackToDumpMenu(int enter) {
+   if( umd_suspending || umd_resume_done != umd_resume_generation )
+      return VLF_EV_RET_NOTHING;
+
    SetWaitIcon(1);
 
    if( enter ) { // Confirm pressed
@@ -2710,6 +2716,9 @@ int OnBackToDumpMenu(int enter) {
 }
 
 int OnBackToMainMenu(int enter) {
+   if( enter && (umd_suspending || umd_resume_done != umd_resume_generation) )
+      return VLF_EV_RET_NOTHING;
+
    SetWaitIcon(1); 
    
    if( enter ) { // Confirm pressed
@@ -2770,6 +2779,9 @@ int OnBackToMainMenu(int enter) {
 }
 
 int OnMainMenuSelect(int select) {
+   if( select < 5 && (umd_suspending || umd_resume_done != umd_resume_generation) )
+      return VLF_EV_RET_NOTHING;
+
    selitem = select; // backup currently selected option
    
    SetWaitIcon(1);
@@ -2947,7 +2959,7 @@ void MainMenu(int select) {
       vlf_texts[1] = vlfGuiAddText(320, 252, "Enter"); // 
       vlfGuiSetTextAlignment(vlf_texts[1], VLF_ALIGNMENT_LEFT);
       vlfGuiSetTextFontSize(vlf_texts[1], 0.70f);
-      
+
    } else { // error - shouldn't be ever reached
       vlf_texts[1] = vlfGuiAddTextF(480/2, 272/2, "mode %d", mode); 
       vlfGuiSetTextAlignment(vlf_texts[1], VLF_ALIGNMENT_CENTER);
@@ -2956,6 +2968,72 @@ void MainMenu(int select) {
    SetFade(); 
 }
    
+static void ClearUmdTexts(void) {
+   if( vlf_text_id != NULL ) vlfGuiSetText(vlf_text_id, "");
+   if( vlf_text_ver != NULL ) vlfGuiSetText(vlf_text_ver, "");
+   if( vlf_text_media != NULL ) vlfGuiSetText(vlf_text_media, "");
+   if( vlf_text_region != NULL ) vlfGuiSetText(vlf_text_region, "");
+   if( vlf_text_volume != NULL ) vlfGuiSetText(vlf_text_volume, "");
+}
+
+static int IsUmdDriveReady(int status) {
+   return status >= 0 && !(status & PSP_UMD_INITING) &&
+          (status & (PSP_UMD_INITED | PSP_UMD_READY));
+}
+
+static int UmdReadyAfterResume(u64 *datasize) {
+   static unsigned int seen_resume, displayed_resume;
+   static u64 next_poll;
+   unsigned int resume = umd_resume_generation;
+
+   if( umd_suspending )
+      return 0;
+
+   if( umd_resume_done == resume ) {
+      if( displayed_resume != resume ) {
+         displayed_resume = resume;
+         if( mode != MENU_DUMP_PROGRESS && !(mode == MENU_DUMP_USER_SWAP && k_full_stage == 2) ) {
+            STATUS_UMD = 0;
+            CONTENT = 0;
+            flag_musicvideo = 0;
+            *datasize = 0;
+            u_id[0] = u_title[0] = u_version[0] = 0;
+
+            if( mode == MENU_MAIN ) {
+               if( umdicon != NULL )
+                  umdicon = (VlfPicture)vlfGuiRemovePicture(umdicon);
+            } else if( mode != MENU_DI && mode != MENU_DKI && mode != MENU_DUMP_SUCCESS ) {
+               ResetScreen();
+               vlfGuiCancelBottomDialog();
+               mode = MENU_MAIN;
+               MainMenu(0);
+            }
+         }
+      }
+      return 1;
+   }
+
+   u64 now = sceKernelGetSystemTimeWide();
+   if( seen_resume != resume ) {
+      seen_resume = resume;
+      next_poll = now;
+      ClearUmdTexts();
+      if( vlf_text_status2 != NULL )
+         vlfGuiSetText(vlf_text_status2, "");
+   } else if( umd_resume_request != resume && now >= next_poll ) {
+      next_poll = now + 100000;
+      int present = sceUmdCheckMedium();
+      if( present == 0 || (present > 0 && !umd_suspending && IsUmdDriveReady(sceUmdGetDriveStat())) )
+         umd_resume_request = resume;
+   }
+
+   if( vlf_text_status1 != NULL )
+      vlfGuiSetText(vlf_text_status1, "Waiting for UMD...");
+   if( vlf_text_swapstatus != NULL )
+      vlfGuiSetText(vlf_text_swapstatus, "Waiting for UMD...");
+   return 0;
+}
+
 int app_main(int argc, char *argv[]) {
    int ret = -1;
    u64 datasize = 0;
@@ -3033,7 +3111,10 @@ int app_main(int argc, char *argv[]) {
    
    /// Main Loop
    while(1) {
+      int umd_ready = UmdReadyAfterResume(&datasize);
       vlfGuiDrawFrame();
+      if( !umd_ready || umd_suspending || umd_resume_done != umd_resume_generation )
+         continue;
 
       /// in-case memory stick was ejected. Reload pictures here (such a rare case though)
       if( mode == MENU_MAIN ) {
@@ -3349,15 +3430,10 @@ int app_main(int argc, char *argv[]) {
             memset(textbuffer2,0,sizeof(textbuffer2)); // clear details buffer
          }
          
-         if(umdicon != NULL)   
+         if( umdicon != NULL )
             umdicon = (VlfPicture)vlfGuiRemovePicture(umdicon);
-         
-         if( vlf_text_id != NULL ) vlfGuiSetText(vlf_text_id, "");
-         if( vlf_text_ver != NULL ) vlfGuiSetText(vlf_text_ver, "");
-         if( vlf_text_media != NULL ) vlfGuiSetText(vlf_text_media, "");
-         if( vlf_text_region != NULL ) vlfGuiSetText(vlf_text_region, "");
-         if( vlf_text_volume != NULL ) vlfGuiSetText(vlf_text_volume, "");
-         
+         ClearUmdTexts();
+
          flag_musicvideo = 0; // reset
          datasize = 0; // reset
          STATUS_UMD = 0;

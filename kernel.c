@@ -44,6 +44,9 @@ enum {
 
 extern char app_path[];
 extern int flag_init, flag_getinfo, flag_validate, flag_content, flag_read_pvd, flag_read_spk, flag_dump_pvd, flag_dump_umd, flag_read_pfi, flag_dump_pfi, flag_read_mki, flag_dump_mki, flag_sfo, flag_reset, flag_exit, flag_patch_spock9;
+extern volatile int umd_suspending;
+extern volatile unsigned int umd_resume_generation, umd_resume_request, umd_resume_done;
+
 #ifdef DEBUG
 extern char debugbuffer1[];
 extern char debugbuffer2[];
@@ -1179,23 +1182,11 @@ void DumpDisc() {
   flag_dump_umd = DONE;
 }
 
-void Reset() {
-  flag_reset = INPROGRESS;
-  
-  #ifdef DEBUG
-  sprintf(debugbuffer1, "reset called");  // "reset called"
-  sprintf(debugbuffer2, "reset called"); 
-  sprintf(debugbuffer3, "reset called"); 
-  #endif
-  
-  _sceAtaDriveReset();
-  
+static void ClearDiscInfo(void) {
   memset(k_MKI, 0, sizeof(k_MKI)); // clear array
   memset(k_PFI, 0, sizeof(k_PFI)); // clear array
   
   GAME = VIDEO = AUDIO = UPDATE = FALSE;
-  
-  removePath("extracted");
   
   memset(k_pvd, 0, sizeof(k_pvd));
   memset(k_pvd_titleid, 0, sizeof(k_pvd_titleid));
@@ -1216,8 +1207,23 @@ void Reset() {
   k_sectors_dumped = 0;
   k_sectors = k_first_lba = k_layer0 = k_layer1 = k_media_format_version = k_sectors_vol0 = k_sectors_vol1 = k_crc32 = -1;
       
-  flag_getinfo = flag_validate = flag_dump_umd = flag_read_pvd = flag_read_spk = flag_content = flag_read_pfi = flag_dump_pfi = flag_read_mki = flag_dump_mki = flag_sfo = flag_patch_spock9 = NOTRUN;
+  flag_getinfo = flag_validate = flag_read_pvd = flag_read_spk = flag_content = flag_read_pfi = flag_read_mki = flag_sfo = NOTRUN;
+}
   
+void Reset() {
+  flag_reset = INPROGRESS;
+
+  #ifdef DEBUG
+  sprintf(debugbuffer1, "reset called");  // "reset called"
+  sprintf(debugbuffer2, "reset called");
+  sprintf(debugbuffer3, "reset called");
+  #endif
+
+  _sceAtaDriveReset();
+
+  ClearDiscInfo();
+  removePath("extracted");
+  flag_dump_umd = flag_dump_pfi = flag_dump_mki = flag_patch_spock9 = NOTRUN;
   flag_reset = DONE;
 }
   
@@ -1536,22 +1542,45 @@ static u8 UC2_106[]  = {
    // // // // // // // // // // // // // // // // // //    
    
    while(1) {
-      if( flag_reset == START ) Reset();
-      if( flag_getinfo == START ) GetDiscInfo();
-      if( flag_validate == START ) ValidateUMD();
-      if( flag_read_mki == START ) ReadMki();
-      if( flag_read_pfi == START ) ReadPfi();
-      if( flag_read_pvd == START ) ReadPVD();
-      if( flag_read_spk == START ) ReadSpock45();
-      if( flag_content == START ) GetContent();
+      if( flag_exit ) break;
+
+      unsigned int resume = umd_resume_generation;
+      if( umd_suspending ) {
+        _sceKernelDelayThread(1000);
+        continue;
+      }
+
+      // These requests only save existing metadata to the Memory Stick.
       if( flag_dump_pvd == START ) DumpPVD();
       if( flag_dump_pfi == START ) DumpPfi();
       if( flag_dump_mki == START ) DumpMki();
-      if( flag_dump_umd == START ) DumpDisc();
-      if( flag_patch_spock9 == START ) PatchSpock9();
-      if( flag_patch_spock9 == PATCH ) PatchSpock9();
-      if( flag_patch_spock9 == UNPATCH ) PatchSpock9();
-      if( flag_exit ) break;
+
+      if( umd_resume_done != resume ) {
+        if( umd_resume_request == resume ) {
+          // A running dump or a pending volume swap still owns the disc metadata.
+          if( flag_dump_umd != START && flag_dump_umd != INPROGRESS &&
+              flag_dump_umd != DONE && k_full_stage != 2 )
+            ClearDiscInfo();
+          flag_reset = DONE;
+          umd_resume_done = resume;
+        }
+        _sceKernelDelayThread(1000);
+        continue;
+      }
+
+      if( !umd_suspending && umd_resume_generation == resume ) {
+        if( flag_reset == START ) Reset();
+        else if( flag_getinfo == START ) GetDiscInfo();
+        else if( flag_validate == START ) ValidateUMD();
+        else if( flag_read_mki == START ) ReadMki();
+        else if( flag_read_pfi == START ) ReadPfi();
+        else if( flag_read_pvd == START ) ReadPVD();
+        else if( flag_read_spk == START ) ReadSpock45();
+        else if( flag_content == START ) GetContent();
+        else if( flag_dump_umd == START ) DumpDisc();
+        else if( flag_patch_spock9 == START || flag_patch_spock9 == PATCH ||
+                 flag_patch_spock9 == UNPATCH ) PatchSpock9();
+      }
       _sceKernelDelayThread(1000); // wait
    }
    

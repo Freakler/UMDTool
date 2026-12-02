@@ -33,44 +33,40 @@
 extern int app_main(int argc, char *argv[]); // main.c
 
 
-//int exited = 0;
-//int suspended = 0;
 char app_path[256] = "test";
+volatile int umd_suspending;
+volatile unsigned int umd_resume_generation;
 
+static int ExitCallback(int arg1, int arg2, void *common) {
+   sceKernelExitGame();
+   return 0;
+}
+
+static int PowerCallback(int arg1, int flags, void *common) {
+   if( flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_RESUMING) )
+      umd_suspending = 1;
+
+   if( flags & PSP_POWER_CB_RESUME_COMPLETE ) {
+      ++umd_resume_generation;
+      umd_suspending = 0;
+   }
+   return 0;
+}
+
+static int CallbackThread(SceSize args, void *argp) {
+   SceUID exit_callback = sceKernelCreateCallback("Exit Callback", ExitCallback, NULL);
+   if( exit_callback >= 0 )
+      sceKernelRegisterExitCallback(exit_callback);
+
+   SceUID power_callback = sceKernelCreateCallback("Power Callback", PowerCallback, NULL);
+   if( power_callback >= 0 && scePowerRegisterCallback(-1, power_callback) < 0 )
+      sceKernelDeleteCallback(power_callback);
+
+   sceKernelSleepThreadCB();
+   return 0;
+}
 
 int SetupCallbacks(void) {
-   int CallbackThread(SceSize args, void *argp) {
-      
-      int exit_callback(int arg1, int arg2, void *common) {
-         // exited = 1; // true
-         sceKernelExitGame(); // handle here and just exit
-         return 0;
-      }
-      
-      /* int power_callback(int unknown, int pwrflags, void* args) {
-         if (pwrflags & PSP_POWER_CB_POWER_SWITCH || pwrflags & PSP_POWER_CB_SUSPENDING) {
-            //suspended = 1; // true
-         }
-         else if (pwrflags & PSP_POWER_CB_RESUMING) {
-            
-         }
-         else if (pwrflags & PSP_POWER_CB_RESUME_COMPLETE) {
-            //suspended = 0; // false
-         }
-
-         return 0;
-      } */
-      
-      SceUID exitCallbackID = sceKernelCreateCallback("Exit Callback", exit_callback, NULL); // register
-      sceKernelRegisterExitCallback(exitCallbackID);
-      
-      //SceUID powerCallbackID = sceKernelCreateCallback("Power Callback", power_callback, NULL); // register
-      //scePowerRegisterCallback(0, powerCallbackID); 
-   
-      sceKernelSleepThreadCB(); // sleep and handle callbacks
-      return 0;
-   }
-
    int thid = sceKernelCreateThread("update_thread", CallbackThread, 0x11, 0xFA0, 0, 0);
    if(thid >= 0)
       sceKernelStartThread(thid, 0, 0);
