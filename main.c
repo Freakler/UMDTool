@@ -3048,7 +3048,7 @@ int app_main(int argc, char *argv[]) {
          ret = pspXploitDoKernelExploit();
          if(ret == 0) {
             pspXploitExecuteKernel((u32)k_main); // kernel.c
-            pspXploitCloseP5(); // this missing before was responsible for suspend and vlfGuiMessageDialog not working because the savedialog was still open
+            //pspXploitCloseP5(); // this missing before was responsible for suspend and vlfGuiMessageDialog not working because the savedialog was still open (now fixed https://github.com/pspdev/psp-cfw-sdk/commit/6c518824925627a30905b7129c543c58cd7c07be) 
          } // else return -1; // use ErrorExitScreen instead
       } // else return -1; // use ErrorExitScreen instead
    
