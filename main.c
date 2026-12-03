@@ -1208,9 +1208,9 @@ void DumpMenu(int select) {
    //SetTitle("netplay_plugin", "tex_gameSharing_icon", "%s v%i.%02i", module_info.modname, module_info.modversion[1], module_info.modversion[0]); // gamesharing icon
    
    /// check multi-volume disc and print different menus depending
-   char *items_multi[] = { "'SYSTEM'-Volume Data", // First volume
-                           "'USER'-Volume Data", // Second volume
-                           "Full Disc (Preservation Mode)", // Both volumes in one ISO
+   char *items_multi[] = { "'SYSTEM' Data", // First volume
+                           "'USER' Data", // Second volume
+                           "Full Disc (Preservation)", // Both volumes in one ISO
                            "Media Key Index",
                            "Physical Format Info",
                          //"Primary Volume Desc.",
@@ -3028,9 +3028,9 @@ static int UmdReadyAfterResume(u64 *datasize) {
    }
 
    if( vlf_text_status1 != NULL )
-      vlfGuiSetText(vlf_text_status1, "Waiting for UMD...");
+      vlfGuiSetText(vlf_text_status1, "Waiting for UMD..");
    if( vlf_text_swapstatus != NULL )
-      vlfGuiSetText(vlf_text_swapstatus, "Waiting for UMD...");
+      vlfGuiSetText(vlf_text_swapstatus, "Waiting for UMD..");
    return 0;
 }
 
@@ -3474,12 +3474,12 @@ int app_main(int argc, char *argv[]) {
 
       /// update selected option description text
       if( mode == MENU_DUMP && vlf_text_description != NULL) {
-         char *dumpmenu[] = { "* Dump the disc's 'USER' data in ISO format to the memory stick", // Single-volume disc
-                              "* Dump the 'SYSTEM' data in ISO format to the memory stick", // Multi-volume disc
-                              "* Dump the 'USER' data in ISO format to the memory stick", // Multi-volume disc
-                              "* Dump the whole disc as one ISO for preservation", // full-disc preservation
-                              "* Dump the discs region identification index to binary file", // MKI
-                              "* Dump info related to the discs physical format to binary file", // PFI
+         char *dumpmenu[] = { "* Dump the 'USER' Volume data in ISO format", // Single-volume disc
+                              "* Dump the 'SYSTEM' Volume data in ISO format", // Multi-volume disc
+                              "* Dump the 'USER' Volume data in ISO format", // Multi-volume disc
+                              "* Dump the whole disc as one file for preservation", // full-disc preservation
+                              "* Dump the discs MediaKeyIndex to binary file", // MKI
+                              "* Dump the discs PhysicalFormatInfo to binary file", // PFI
                               "* Display Spock related session information" }; // Spock 4/5
              
          int option = (k_media_format_version == 0 ? (vlfGuiCentralMenuSelection() == 0 ? 0 : vlfGuiCentralMenuSelection() + 3 ) // single
