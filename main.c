@@ -25,12 +25,14 @@
 #include <pspreg.h>
 #include <psprtc.h>
 #include <psputils.h>
+#include <psputility_sysparam.h>
 #include <pspgu.h>
 #include <pspgum.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include <string.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <malloc.h>
 #include <pspumd.h>
@@ -47,15 +49,18 @@ extern char app_path[]; // crt0.c
 extern void k_main(); // kernel.c
 extern int GAME, VIDEO, AUDIO, UPDATE;
 extern int k_model, k_region_psp, k_region, k_media, k_tachyon, k_baryon, k_revid, k_devstat, k_mgrhwver, k_error, k_test;
-extern int k_sectors, k_sectors_dumped, k_layer0, k_layer1, k_first_lba, k_media_format_version, k_sectors_vol0, k_sectors_vol1, k_full_stage;
+extern volatile int k_sectors_dumped, k_dump_total_sectors;
+extern int k_sectors, k_layer0, k_layer1, k_first_lba, k_media_format_version, k_sectors_vol0, k_sectors_vol1, k_full_stage;
 extern char k_spock[], k_lpnver[], k_umdfw[], k_umdpid[], k_umdvid[];
 extern unsigned char k_DKI[], k_MKI[], k_PFI[], k_spk1[], k_spk4[], k_spk5[];
-extern char k_targetpath[], k_targetname[], k_target[], k_temptarget[];
+extern char k_targetpath[], k_targetname[], k_target[], k_temptarget[], k_metadata_dump_path[];
+extern unsigned char k_dump_pvd_created[17], k_dump_log_pvd[2][2048];
+extern void CaptureDumpLogPvd(void);
 extern char k_pvd[], k_pvd_date[], k_pvd_datetime[], k_pvd_titleid[], k_pvd_key[], k_pvd_cat[];
 extern unsigned k_crc32;
 
 #define DUMP_FULL (dump_preservation && k_media_format_version)
-#define DUMP_SUFFIX (DUMP_FULL ? "" : (k_media_format_version ? (k_first_lba ? "_vol1" : "_vol0") : ""))
+#define DUMP_SUFFIX (DUMP_FULL ? "" : (k_media_format_version ? (k_first_lba ? "_USER" : "_SYSTEM") : ""))
 
 int selitem, STATUS_UMD = 0, STATUS_MST = 0, CONTENT = 0;
 int dump_preservation = 0; // preservation mode (full disc image)
@@ -76,7 +81,7 @@ uint16_t widebuffer[512] = L"Ipsum";
 char u_title[256] = "", u_id[16] = "", u_version[8] = "";
 
 int flag_musicvideo = 0; // not used in kernel.c
-int flag_init = 0, flag_prepare = 0, flag_validate = 0, flag_getinfo = 0, flag_read_pvd = 0, flag_read_spk = 0, flag_patch_spock9 = 0, flag_dump_umd = 0, flag_content = 0, flag_read_pfi = 0, flag_dump_pfi = 0, flag_dump_pvd = 0, flag_read_mki = 0, flag_dump_mki = 0, flag_reset = 0, flag_exit = 0, flag_sfo = 0; // used in kernel.c
+int flag_init = 0, flag_prepare = 0, flag_validate = 0, flag_getinfo = 0, flag_read_pvd = 0, flag_read_spk = 0, flag_content = 0, flag_read_pfi = 0, flag_dump_pvd = 0, flag_read_mki = 0, flag_exit = 0, flag_sfo = 0; // used in kernel.c
 
 int background = -1; // current vlf background color (01-12.bmp / 13-27.bmp)
 
@@ -87,19 +92,49 @@ int media_mode = 0; // icon + title or SFO view
 int summary_status = 0; // summary page entered with this status (used for detecting if refresh needed)
 
 static char dump_log_path[1024];
-static char dump_log_text[2048];
+static char dump_log_text[64 * 1024];
+static int dump_log_multi_volume;
+static const struct {
+   const char *type;
+   const char *disc_path;
+} dump_sfo_files[] = {
+   { "GAME", "/PSP_GAME/PARAM.SFO" },
+   { "VIDEO", "/UMD_VIDEO/PARAM.SFO" },
+   { "AUDIO", "/UMD_AUDIO/PARAM.SFO" },
+   { "UPDATE", "/PSP_GAME/SYSDIR/UPDATE/PARAM.SFO" }
+};
+static struct {
+   size_t length;
+   unsigned char data[8192];
+} dump_sfo[sizeof(dump_sfo_files) / sizeof(dump_sfo_files[0])];
 static int dump_log_length;
 static u64 dump_started_at;
+static char dump_output_path[1024];
+static int dump_bar_hidden, dump_bar_can_move;
+static float dump_bar_x[2];
+static int dump_show_details, dump_view_changed;
+static struct {
+   u64 next_detail_refresh, next_free_check;
+   u64 sample_at, bytes_per_second, free_bytes;
+   int sample_sectors, free_available, target_known;
+} dump_progress;
+volatile int flag_dump_umd, flag_dump_pfi, flag_dump_mki;
+volatile int flag_reset, flag_patch_spock9, disc_removed;
+static int metadata_dialog_page, metadata_dialog_has_storage;
+static int SaveDumpLog(void);
+extern int CaptureSwapDiscFingerprint(void);
+extern int SwapDiscFingerprintMatches(void);
 extern volatile int umd_suspending;
 extern volatile unsigned int umd_resume_generation;
 volatile unsigned int umd_resume_request, umd_resume_done;
 static VlfShadowedPicture triangle_action_icon;
+static int triangle_action_text_index;
 static int (*triangle_action_handler)(void *);
 
 
 /////////////////////////////////////////////////////////////////////////////
 
-PSP_MODULE_INFO("UMDTool", 0, 1, 1); // string name, int user_or_kernel, int version_major, int version_minor
+PSP_MODULE_INFO("UMDTool", 0, 1, 2); // string name, int user_or_kernel, int version_major, int version_minor
 PSP_MAIN_THREAD_ATTR(0);
 
 
@@ -126,7 +161,7 @@ char *PrintHumanReadable(u64 size) { // double precision conflicts with vlflibc 
    return buff;
 }
    
-u64 GetFreeMemoryStickSize() { // in bytes
+static int ReadMemoryStickFreeSpace(u64 *bytes) {
   
    typedef struct {
      unsigned long clusters_max;
@@ -137,17 +172,20 @@ u64 GetFreeMemoryStickSize() { // in bytes
    } sDev_Disk_Info; 
    
    sDev_Disk_Info info;
-   u32 *pbuf = &info;
+   sDev_Disk_Info *pbuf = &info;
    
    memset(&info, 0, sizeof(info)); 
      
-   sceIoDevctl("ms0:", 0x02425818, &pbuf, 4, NULL, 0);
-   
-   // u64 smax  = (info.clusters_max  * info.sector_count) * info.sector_size;
-   u64 sfree = (info.clusters_free * info.sector_count) * info.sector_size;
-   // u64 sused = smax - sfree;
-   
-   return sfree;  
+   int result = sceIoDevctl("ms0:", 0x02425818, &pbuf, sizeof(pbuf), NULL, 0);
+   if( result >= 0 )
+      *bytes = (info.clusters_free * info.sector_count) * info.sector_size;
+   return result;
+}
+
+u64 GetFreeMemoryStickSize() {
+   u64 bytes = 0;
+   ReadMemoryStickFreeSpace(&bytes);
+   return bytes;
 }
 
 void GetSfoValueByKey(char *sfo, char *key, int *value) { // value
@@ -497,11 +535,12 @@ static void AddTriangleAction(int text_index, char *label, int (*handler)(void *
    triangle_action_icon = vlfGuiAddTriangle(120+25, 254);
    vlf_texts[text_index] = vlfGuiAddText(120+44, 254, label);
    vlfGuiSetTextFontSize(vlf_texts[text_index], TEXTSIZE_SMALL);
+   triangle_action_text_index = text_index;
    triangle_action_handler = handler;
    vlfGuiAddEventHandler(PSP_CTRL_TRIANGLE, -1, handler, NULL);
 }
 
-void ResetScreen() { // destruct old items   
+static void ClearScreen(int keep_progress_bar) {
    int i;
 
    for(i = 0; i < vlf_text_items; i++)
@@ -581,8 +620,10 @@ void ResetScreen() { // destruct old items
    if(vlf_progresspercent != NULL)
       vlf_progresspercent = (VlfText)vlfGuiRemoveText(vlf_progresspercent);
 
-   if(vlf_progressbar != NULL)
-      vlf_progressbar = (VlfProgressBar)vlfGuiRemoveProgressBar(vlf_progressbar);
+   if( !keep_progress_bar && vlf_progressbar != NULL ) {
+      vlfGuiRemoveProgressBar(vlf_progressbar);
+      vlf_progressbar = NULL;
+   }
 
       
    /// in MENU_CONT
@@ -606,6 +647,10 @@ void ResetScreen() { // destruct old items
    }
    
    vlfGuiCancelCentralMenu();
+}
+
+void ResetScreen() {
+   ClearScreen(0);
 }
 
 void SetFade() {
@@ -634,6 +679,236 @@ void ErrorExitScreen(char* text, int errorcode) {
 }
 
 
+enum { DUMP_PATH_LINES = 6, DUMP_OUTPUT_WIDTH = 428 };
+
+enum {
+   DUMP_VIEW_TOGGLE = 1,
+   DUMP_FILE_LABEL,
+   DUMP_FILE_NAME,
+   DUMP_FILE_CONTINUATION,
+   DUMP_PERCENT_LABEL = DUMP_FILE_NAME + DUMP_PATH_LINES, DUMP_PERCENT,
+   DUMP_WRITTEN_LABEL, DUMP_WRITTEN,
+   DUMP_TIMES_LABEL, DUMP_TIMES,
+   DUMP_SECTOR_LABEL, DUMP_SECTOR,
+   DUMP_RATE_LABEL, DUMP_RATE,
+   DUMP_FREE_LABEL, DUMP_FREE
+};
+
+static void FormatDumpDuration(char *text, size_t size, u64 seconds) {
+   snprintf(text, size, "%02u:%02u:%02u", (unsigned int)(seconds / 3600),
+            (unsigned int)((seconds / 60) % 60), (unsigned int)(seconds % 60));
+}
+
+static int OnToggleDumpDetails(void *param) {
+   if( mode == MENU_DUMP_PROGRESS && (flag_dump_umd == START || flag_dump_umd == INPROGRESS) ) {
+      dump_show_details = !dump_show_details;
+      dump_view_changed = 1;
+   }
+   return VLF_EV_RET_REMOVE_EVENT;
+}
+
+static void AddDumpDetail(int slot, int x, int y, char *label) {
+   vlf_texts[slot - 1] = vlfGuiAddText(x, y, label);
+   vlfGuiSetTextAlignment(vlf_texts[slot - 1], VLF_ALIGNMENT_LEFT);
+   vlfGuiSetTextFontSize(vlf_texts[slot - 1], TEXTSIZE_SMALL);
+   vlf_texts[slot] = vlfGuiAddText(x, y + 17, "--");
+   vlfGuiSetTextAlignment(vlf_texts[slot], VLF_ALIGNMENT_LEFT);
+   vlfGuiSetTextFontSize(vlf_texts[slot], 0.75f);
+}
+
+static const struct {
+   int slot;
+   char *label;
+} dump_detail_fields[] = {
+   { DUMP_PERCENT, "Progress" }, { DUMP_WRITTEN, "Written" },
+   { DUMP_TIMES, "Elapsed / est. left" }, { DUMP_SECTOR, "Current / last sector (LBA)" },
+   { DUMP_RATE, "Read speed" }, { DUMP_FREE, "Free on Memory Stick" }
+};
+
+// VLF uses its shared intraFont for text. Normalize the measured width to
+// this screen's text size without changing the shared font's current style.
+struct intraFont;
+extern struct intraFont *vlfMainFont;
+extern float intraFontMeasureTextUCS2(struct intraFont *font, const uint16_t *text);
+
+static float DumpFontScale(void) {
+   float current_size;
+   if( vlfMainFont == NULL )
+      return 0.0f;
+
+   // The intraFont bundled with VLF stores its active text size at +0x34.
+   memcpy(&current_size, (const unsigned char *)vlfMainFont + 0x34, sizeof(current_size));
+   if( !(current_size > 0.0f && current_size <= 4.0f) )
+      return 0.0f;
+   return TEXTSIZE_SMALL / current_size;
+}
+
+static int DumpLineLength(uint16_t *text, int length, float scale) {
+   if( scale <= 0.0f )
+      return length > 48 ? 48 : length;
+   if( intraFontMeasureTextUCS2(vlfMainFont, text) * scale <= DUMP_OUTPUT_WIDTH )
+      return length;
+
+   int low = 1, high = length;
+   while( low < high ) {
+      int mid = (low + high + 1) / 2;
+      uint16_t next = text[mid];
+      text[mid] = 0;
+      float width = intraFontMeasureTextUCS2(vlfMainFont, text) * scale;
+      text[mid] = next;
+      if( width <= DUMP_OUTPUT_WIDTH )
+         low = mid;
+      else
+         high = mid - 1;
+   }
+   return low;
+}
+
+static void SetDumpOutputPath(uint16_t *path, int length, float scale) {
+   float size = TEXTSIZE_SMALL;
+   if( scale > 0.0f ) {
+      // Leave space for the last glyph on each line when wrapping a very long path.
+      float width = intraFontMeasureTextUCS2(vlfMainFont, path) * scale;
+      float capacity = DUMP_PATH_LINES * (DUMP_OUTPUT_WIDTH - 18);
+      if( width > capacity ) {
+         size *= capacity / width;
+         scale *= capacity / width;
+      }
+   }
+
+   int lines = 0;
+   for( int i = 0; i < DUMP_PATH_LINES; i++ ) {
+      int count = DumpLineLength(path, length, scale);
+      if( count > 0 )
+         lines++;
+      uint16_t next = path[count];
+      path[count] = 0;
+      vlfGuiSetTextFontSize(vlf_texts[DUMP_FILE_NAME + i], size);
+      vlfGuiSetTextW(vlf_texts[DUMP_FILE_NAME + i], path);
+      path[count] = next;
+      path += count;
+      length -= count;
+   }
+
+   int first_y = lines > 2 ? 96 + (lines - 2) * 13 : 96;
+   int row_height = (210 - first_y) / 2;
+   if( row_height > 43 )
+      row_height = 43;
+   for( unsigned int i = 0; i < sizeof(dump_detail_fields) / sizeof(dump_detail_fields[0]); i++ ) {
+      int slot = dump_detail_fields[i].slot;
+      int x = i % 2 ? 250 : 26;
+      int y = first_y + (i / 2) * row_height;
+      vlfGuiSetTextXY(vlf_texts[slot - 1], x, y);
+      vlfGuiSetTextXY(vlf_texts[slot], x, y + 17);
+   }
+}
+
+static void SetDumpOutputName(void) {
+   const char *path = dump_output_path;
+   if( !dump_show_details ) {
+      const char *slash = strrchr(path, '/');
+      if( slash != NULL )
+         path = slash + 1;
+   }
+
+   uint16_t text[sizeof(dump_output_path) + 7];
+   utf8_to_utf16(path, text);
+   int length = 0;
+   while( text[length] )
+      length++;
+   float scale = DumpFontScale();
+   if( dump_show_details ) {
+      SetDumpOutputPath(text, length, scale);
+      return;
+   }
+
+   int first = DumpLineLength(text, length, scale);
+   uint16_t next = text[first];
+   text[first] = 0;
+   vlfGuiSetTextW(vlf_texts[DUMP_FILE_NAME], text);
+   text[first] = next;
+
+   uint16_t *second = text + first;
+   int remaining = length - first;
+   int count = DumpLineLength(second, remaining, scale);
+   if( count < remaining ) {
+      // Keep the extension visible if the name needs more than two lines.
+      const uint16_t suffix[] = {'.', '.', '.', '.', 'i', 's', 'o', 0};
+      if( scale <= 0.0f && count > 41 )
+         count = 41;
+      for( ;; ) {
+         memcpy(second + count, suffix, sizeof(suffix));
+         if( scale <= 0.0f || count == 0 ||
+             intraFontMeasureTextUCS2(vlfMainFont, second) * scale <= DUMP_OUTPUT_WIDTH )
+            break;
+         count--;
+      }
+   }
+   vlfGuiSetTextW(vlf_texts[DUMP_FILE_CONTINUATION], second);
+}
+
+static void AddDumpOutputName(int x, int y, int alignment) {
+   int count = dump_show_details ? DUMP_PATH_LINES : 2;
+   int spacing = dump_show_details ? 13 : 15;
+   for( int i = 0; i < count; i++ ) {
+      int slot = DUMP_FILE_NAME + i;
+      vlf_texts[slot] = vlfGuiAddText(x, y + i * spacing, "--");
+      vlfGuiSetTextAlignment(vlf_texts[slot], alignment);
+      vlfGuiSetTextFontSize(vlf_texts[slot], TEXTSIZE_SMALL);
+   }
+}
+
+static void AddDumpDetails(void) {
+   vlf_texts[DUMP_FILE_LABEL] = vlfGuiAddText(26, 42, "Output file");
+   vlfGuiSetTextAlignment(vlf_texts[DUMP_FILE_LABEL], VLF_ALIGNMENT_LEFT);
+   vlfGuiSetTextFontSize(vlf_texts[DUMP_FILE_LABEL], TEXTSIZE_SMALL);
+   AddDumpOutputName(26, 60, VLF_ALIGNMENT_LEFT);
+   for( unsigned int i = 0; i < sizeof(dump_detail_fields) / sizeof(dump_detail_fields[0]); i++ )
+      AddDumpDetail(dump_detail_fields[i].slot, i % 2 ? 250 : 26,
+                    96 + (i / 2) * 43, dump_detail_fields[i].label);
+}
+
+// The bundled VLF stores these model matrices before its progress state.
+// Offscreen placement keeps its interpolation running while Details is open.
+static const int dump_bar_matrix_offsets[] = { 0x20, 0x60 };
+
+static void CreateDumpProgressBar(int y) {
+   vlf_progressbar = vlfGuiAddProgressBar(y);
+   dump_bar_hidden = 0;
+   dump_bar_can_move = 0;
+   if( vlf_progressbar == NULL )
+      return;
+
+   unsigned char *bar = (unsigned char *)vlf_progressbar;
+   for( unsigned int i = 0; i < sizeof(dump_bar_matrix_offsets) / sizeof(dump_bar_matrix_offsets[0]); i++ ) {
+      ScePspFMatrix4 matrix;
+      memcpy(&matrix, bar + dump_bar_matrix_offsets[i], sizeof(matrix));
+      if( matrix.x.x != 1.0f || matrix.y.y != 1.0f || matrix.z.z != 1.0f || matrix.w.w != 1.0f ||
+          !(matrix.w.x >= -480.0f && matrix.w.x <= 480.0f) )
+         return;
+      dump_bar_x[i] = matrix.w.x;
+   }
+   dump_bar_can_move = 1;
+}
+
+static void SetDumpProgressBarHidden(int hidden) {
+   if( vlf_progressbar == NULL || hidden == dump_bar_hidden )
+      return;
+
+   if( dump_bar_can_move ) {
+      unsigned char *bar = (unsigned char *)vlf_progressbar;
+      for( unsigned int i = 0; i < sizeof(dump_bar_matrix_offsets) / sizeof(dump_bar_matrix_offsets[0]); i++ ) {
+         float x = dump_bar_x[i] + (hidden ? 1024.0f : 0.0f);
+         memcpy(bar + dump_bar_matrix_offsets[i] + offsetof(ScePspFMatrix4, w) +
+                offsetof(ScePspFVector4, x), &x, sizeof(x));
+      }
+   } else {
+      vlfGuiSetProgressBarFade(vlf_progressbar, hidden ? VLF_FADE_MODE_OUT : VLF_FADE_MODE_IN,
+                               VLF_FADE_SPEED_SUPER_FAST, 0);
+   }
+   dump_bar_hidden = hidden;
+}
+
 void DumpInProgress() {
    int x = 480/2, y = 272/2;
    
@@ -650,35 +925,257 @@ void DumpInProgress() {
    vlfGuiSetTextAlignment(str_status3, VLF_ALIGNMENT_CENTER);
    #endif
 
-   /// Progress String
-   vlf_progresstext = (VlfText)vlfGuiAddText(x-160, y-25, "Waiting..."); // 
-   vlfGuiSetTextAlignment(vlf_progresstext, VLF_ALIGNMENT_LEFT);
-   
-   /// Progress Bar (calculated in main loop though)
-   if(vlf_progressbar == NULL)
-      vlf_progressbar = vlfGuiAddProgressBar(y);
-   
-   /// Progress Percentage
-   vlf_progresspercent = (VlfText)vlfGuiAddText(x, y+15, "n/a");
-   vlfGuiSetTextAlignment(vlf_progresspercent, VLF_ALIGNMENT_CENTER);
-   
-   
+   if( vlf_progressbar == NULL )
+      CreateDumpProgressBar(y);
+   SetDumpProgressBarHidden(dump_show_details);
+
+   if( dump_show_details ) {
+      AddDumpDetails();
+   } else {
+      AddDumpOutputName(x, 72, VLF_ALIGNMENT_CENTER);
+      vlf_progresstext = vlfGuiAddText(x-160, y-25, "Preparing drive...");
+      vlfGuiSetTextAlignment(vlf_progresstext, VLF_ALIGNMENT_LEFT);
+      vlf_progresspercent = vlfGuiAddText(x, y+15, "--");
+      vlfGuiSetTextAlignment(vlf_progresspercent, VLF_ALIGNMENT_CENTER);
+   }
+
+   SetDumpOutputName();
+   AddTriangleAction(DUMP_VIEW_TOGGLE, dump_show_details ? "Progress" : "Details", OnToggleDumpDetails);
    vlfGuiBottomDialog(-1, VLF_DI_CANCEL, 0, 1, VLF_DEFAULT, OnDumpInProgress);
+}
+
+static void CaptureDumpLogSfo(void) {
+   if( flag_content != DONE )
+      return;
+
+   int available[] = { GAME, VIDEO, AUDIO, UPDATE };
+   for( unsigned int i = 0; i < sizeof(dump_sfo_files) / sizeof(dump_sfo_files[0]); ++i ) {
+      if( !available[i] || dump_sfo[i].length )
+         continue;
+
+      char path[40];
+      snprintf(path, sizeof(path), "extracted/%s_PARAM.SFO", dump_sfo_files[i].type);
+      SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+      if( fd < 0 )
+         continue;
+
+      SceOff size = sceIoLseek(fd, 0, PSP_SEEK_END);
+      if( size >= (SceOff)sizeof(SFOHeader) && size <= (SceOff)sizeof(dump_sfo[i].data) &&
+          sceIoLseek(fd, 0, PSP_SEEK_SET) == 0 &&
+          sceIoRead(fd, dump_sfo[i].data, size) == size )
+         dump_sfo[i].length = size;
+      sceIoClose(fd);
+   }
+}
+
+static void BeginDumpLogMetadata(int multi_volume) {
+   dump_log_multi_volume = multi_volume;
+   memset(k_dump_log_pvd, 0, sizeof(k_dump_log_pvd));
+   for( unsigned int i = 0; i < sizeof(dump_sfo) / sizeof(dump_sfo[0]); ++i )
+      dump_sfo[i].length = 0;
+   CaptureDumpLogPvd();
+   CaptureDumpLogSfo();
+}
+
+static void StartDumpStage(void) {
+   CaptureDumpLogSfo();
+   if( DUMP_FULL && flag_read_pvd == NOTRUN )
+      flag_read_pvd = START;
+   memset(&dump_progress, 0, sizeof(dump_progress));
+   dump_view_changed = 0;
+   k_dump_total_sectors = 0;
+   DumpInProgress();
    SetFade();
+   flag_dump_umd = START;
+}
+
+static void UpdateDumpProgress(void) {
+   if( dump_view_changed ) {
+      dump_view_changed = 0;
+      ClearScreen(1);
+      vlfGuiCancelBottomDialog();
+      DumpInProgress();
+      dump_progress.next_detail_refresh = 0;
+      dump_progress.next_free_check = 0;
+   }
+
+   u64 now = sceKernelGetSystemTimeWide();
+   int total = flag_dump_umd == INPROGRESS ? k_dump_total_sectors : 0;
+   if( total < 0 )
+      total = 0;
+   int copied = total > 0 ? k_sectors_dumped : 0;
+   if( copied > total )
+      copied = total;
+   int percent = total > 0 ? (int)((100ULL * copied) / total) : 0;
+   if( vlf_progressbar != NULL && total > 0 )
+      vlfGuiProgressBarSetProgress(vlf_progressbar, percent);
+
+   if( dump_show_details ) {
+      if( now < dump_progress.next_detail_refresh )
+         return;
+      dump_progress.next_detail_refresh = now + 100000;
+   }
+
+   u64 copied_bytes = (u64)copied * 0x800;
+
+   if( total > 0 ) {
+      if( !dump_progress.target_known ) {
+         snprintf(dump_output_path, sizeof(dump_output_path), "%s", k_target);
+         dump_progress.target_known = 1;
+         SetDumpOutputName();
+      }
+      if( !dump_progress.sample_at ) {
+         dump_progress.sample_at = now;
+         dump_progress.sample_sectors = copied;
+      } else if( now - dump_progress.sample_at >= 500000 ) {
+         int sectors = copied - dump_progress.sample_sectors;
+         dump_progress.bytes_per_second = sectors > 0 ?
+            ((u64)sectors * 0x800 * 1000000) / (now - dump_progress.sample_at) : 0;
+         dump_progress.sample_at = now;
+         dump_progress.sample_sectors = copied;
+      }
+   }
+
+   char *phase = "Preparing drive...";
+   if( flag_dump_umd == START && dump_preservation && k_full_stage != 2 )
+      phase = "Saving PFI and MKI...";
+   else if( total > 0 && copied == total )
+      phase = "Finalizing ISO...";
+   else if( total > 0 )
+      phase = k_media_format_version == 1 ?
+              (k_first_lba > 0 ? "Reading USER volume" : "Reading SYSTEM volume") : "Reading disc";
+
+   if( !dump_show_details ) {
+      if( vlf_progresstext != NULL ) {
+         if( total > 0 && copied < total )
+            vlfGuiSetTextF(vlf_progresstext, "Dumping sector 0x%X ...", DUMP_FULL ? copied : k_first_lba + copied);
+         else
+            vlfGuiSetText(vlf_progresstext, phase);
+      }
+      if( vlf_progresspercent != NULL )
+         vlfGuiSetTextF(vlf_progresspercent, "%d%% (%s)", percent, PrintHumanReadable(copied_bytes));
+      return;
+   }
+
+   if( now >= dump_progress.next_free_check ) {
+      dump_progress.free_available = ReadMemoryStickFreeSpace(&dump_progress.free_bytes) >= 0;
+      dump_progress.next_free_check = now + 1000000;
+      vlfGuiSetText(vlf_texts[DUMP_FREE], dump_progress.free_available ?
+                    PrintHumanReadable(dump_progress.free_bytes) : "Unavailable");
+   }
+
+   if( total > 0 ) {
+      char written[16];
+      snprintf(written, sizeof(written), "%s", PrintHumanReadable(copied_bytes));
+      vlfGuiSetTextF(vlf_texts[DUMP_WRITTEN], "%s / %s", written,
+                     PrintHumanReadable((u64)total * 0x800));
+      vlfGuiSetTextF(vlf_texts[DUMP_PERCENT], "%d%%", percent);
+      unsigned int first_lba = DUMP_FULL ? 0 : k_first_lba;
+      unsigned int last_lba = first_lba + total - 1;
+      unsigned int current_lba = copied < total ? first_lba + copied : last_lba;
+      vlfGuiSetTextF(vlf_texts[DUMP_SECTOR], "0x%X / 0x%X", current_lba, last_lba);
+   } else {
+      vlfGuiSetText(vlf_texts[DUMP_WRITTEN], "--");
+      vlfGuiSetText(vlf_texts[DUMP_PERCENT], "--");
+      vlfGuiSetText(vlf_texts[DUMP_SECTOR], "--");
+   }
+
+   unsigned int elapsed = (now - dump_started_at) / 1000000;
+   u64 speed = dump_progress.bytes_per_second;
+   if( speed > 0 && total > 0 ) {
+      u64 bytes_left = (u64)(total - copied) * 0x800;
+      unsigned int remaining = (bytes_left + speed - 1) / speed;
+      int show_minutes = remaining >= 60;
+      unsigned int amount = show_minutes ? (remaining + 30) / 60 : remaining;
+      const char *unit = show_minutes ? "Minute" : "Second";
+      vlfGuiSetTextF(vlf_texts[DUMP_TIMES], "%02u:%02u / %u %s%s",
+                     elapsed / 60, elapsed % 60, amount, unit, amount == 1 ? "" : "s");
+      vlfGuiSetTextF(vlf_texts[DUMP_RATE], "%s/s", PrintHumanReadable(speed));
+   } else {
+      vlfGuiSetTextF(vlf_texts[DUMP_TIMES], "%02u:%02u / --", elapsed / 60, elapsed % 60);
+      vlfGuiSetText(vlf_texts[DUMP_RATE], "--");
+   }
+}
+
+static int ReadPvdDigits(const unsigned char **bytes, int count) {
+   int value = 0;
+   while( count-- > 0 )
+      value = value * 10 + *(*bytes)++ - '0';
+   return value;
+}
+
+static int ParsePvdCreationTime(const unsigned char *pvd, ScePspDateTime *time, int *offset_minutes) {
+   for( int i = 0; i < 16; ++i ) {
+      if( pvd[i] < '0' || pvd[i] > '9' )
+         return 0;
+   }
+
+   // ECMA-119 stores the offset as a signed count of 15-minute intervals.
+   int offset = pvd[16] < 0x80 ? pvd[16] : pvd[16] - 0x100;
+   if( offset < -48 || offset > 52 )
+      return 0;
+   *offset_minutes = offset * 15;
+
+   time->year = ReadPvdDigits(&pvd, 4);
+   time->month = ReadPvdDigits(&pvd, 2);
+   time->day = ReadPvdDigits(&pvd, 2);
+   time->hour = ReadPvdDigits(&pvd, 2);
+   time->minute = ReadPvdDigits(&pvd, 2);
+   time->second = ReadPvdDigits(&pvd, 2);
+   time->microsecond = ReadPvdDigits(&pvd, 2) * 10000;
+   return time->year > 0 && sceRtcCheckValid(time) == 0;
+}
+
+static int SetIsoFileTimes(SceIoStat *info, int stat_result) {
+   ScePspDateTime pvd_time;
+   int offset;
+   if( !ParsePvdCreationTime(k_dump_pvd_created, &pvd_time, &offset) )
+      return 0;
+
+   int offset_abs = offset < 0 ? -offset : offset;
+   if( stat_result < 0 )
+      return stat_result;
+
+   u64 ticks, local_ticks;
+   int result = sceRtcGetTick(&pvd_time, &ticks);
+   if( result < 0 )
+      return result;
+
+   u64 offset_ticks = (u64)offset_abs * 60 * sceRtcGetTickResolution();
+   if( offset >= 0 && ticks < offset_ticks )
+      return -1;
+
+   u64 utc_ticks = offset < 0 ? ticks + offset_ticks : ticks - offset_ticks;
+   // The Memory Stick file system stores a local date and time.
+   result = sceRtcConvertUtcToLocalTime(&utc_ticks, &local_ticks);
+   if( result < 0 )
+      return result;
+
+   ScePspDateTime local_time;
+   result = sceRtcSetTick(&local_time, &local_ticks);
+   if( result < 0 )
+      return result;
+   if( local_time.year < 1980 || local_time.year > 2107 )
+      return -1;
+
+   info->sce_st_ctime = info->sce_st_mtime = local_time;
+   const int creation_time = 0x0008, modification_time = 0x0020;
+   return sceIoChstat(k_target, info, creation_time | modification_time);
 }
 
 void DumpSuccess() {
    int t = 0, x = 480/2, y = 90;
-   unsigned int elapsed_seconds = (sceKernelGetSystemTimeWide() - dump_started_at) / 1000000;
    char elapsed_time[16];
-   snprintf(elapsed_time, sizeof(elapsed_time), "%02u:%02u:%02u",
-            elapsed_seconds / 3600, (elapsed_seconds / 60) % 60, elapsed_seconds % 60);
+   FormatDumpDuration(elapsed_time, sizeof(elapsed_time), (sceKernelGetSystemTimeWide() - dump_started_at) / 1000000);
    SceIoStat iso_info;
    int size_result = sceIoGetstat(k_target, &iso_info);
 
+   int timestamp_result = SetIsoFileTimes(&iso_info, size_result);
+   CaptureDumpLogSfo();
    mode = MENU_DUMP_SUCCESS;
-   PrepareDumpLog(elapsed_time);
-   
+   PrepareDumpLog(elapsed_time, timestamp_result);
+   int log_saved = dump_preservation && SaveDumpLog();
+
    /// debug messages (calculated in main loop though)
    #ifdef DEBUG
    str_status1 = (VlfText)vlfGuiAddText(x, y-100, "debug 0");
@@ -692,28 +1189,37 @@ void DumpSuccess() {
    vlfGuiSetTextAlignment(str_status3, VLF_ALIGNMENT_CENTER);
    #endif
    
-   vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y, "Success!");
+   vlf_texts[++t] = vlfGuiAddText(x, y, dump_preservation && !log_saved ? "ISO saved" : "Success!");
    vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
    
    vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y+30, k_target);
    vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
    vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
    
-   vlf_texts[++t] = vlfGuiAddTextF(x, y+70, "ISO Size: %s",
-                                   size_result >= 0 ? PrintHumanReadable(iso_info.st_size) : "Unavailable");
-   vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
-   vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
+   char crc[9];
+   snprintf(crc, sizeof(crc), "%08X", k_crc32);
+   const struct {
+      int column;
+      char *label;
+      char *value;
+   } fields[] = {
+      { 90,  "ISO Size:", size_result >= 0 ? PrintHumanReadable(iso_info.st_size) : "Unavailable" },
+      { 240, "Time Elapsed:", elapsed_time },
+      { 390, "CRC32:", crc }
+   };
 
-   vlf_texts[++t] = vlfGuiAddTextF(x, y+90, "Time Elapsed: %s", elapsed_time);
-   vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
-   vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
+   for( unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++ ) {
+      vlf_texts[++t] = vlfGuiAddText(fields[i].column, y + 70, fields[i].label);
+      vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
+      vlf_texts[++t] = vlfGuiAddText(fields[i].column, y + 92, fields[i].value);
+      vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
+      vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
+   }
 
-   vlf_texts[++t] = (VlfText)vlfGuiAddTextF(x, y+110, "CRC32: %08X", k_crc32);
-   vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
-   vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
-         
-   AddTriangleAction(++t, "Save Log", OnSaveDumpLog);
-   save_log_status = vlfGuiAddText(x, y+134, "");
+   if( !dump_preservation )
+      AddTriangleAction(++t, "Save Log", OnSaveDumpLog);
+   save_log_status = vlfGuiAddText(x, y+134, dump_preservation ?
+                                  (log_saved ? "Logfile saved!" : "Could not save log!") : "");
    vlfGuiSetTextAlignment(save_log_status, VLF_ALIGNMENT_CENTER);
    vlfGuiSetTextFontSize(save_log_status, TEXTSIZE_SMALL);
 
@@ -783,6 +1289,8 @@ void DumpMenu_Check() {
    
    u64 filesize = (DUMP_FULL ? k_sectors : (k_media_format_version ? (k_first_lba ? k_sectors_vol1 : k_sectors_vol0) : k_sectors )) * 0x800; // bytes     // (we do not use size from PVD here because of special cases like UMDT-99813)
    if( !DUMP_FULL && *(int*)&k_pvd[0] == 0x30444301 && *(int*)&k_pvd[0x50] * 0x800 < filesize ) filesize = *(int*)&k_pvd[0x50] * 0x800; // actually use PVD size if available and smaller
+   // Reserve space for the PFI, MKI and log as well as the ISO.
+   u64 required_space = filesize + (dump_preservation ? 0x4800 + sizeof(dump_log_text) : 0);
    u64 freespace = GetFreeMemoryStickSize(); // bytes
 
    char targetfile[512] = "";
@@ -825,7 +1333,7 @@ void DumpMenu_Check() {
       
    
    /// ERROR - gathering critical needed info failed
-   } else if( flag_getinfo == ERROR || flag_read_pfi == ERROR || flag_read_mki == ERROR ) { 
+   } else if( flag_getinfo == ERROR || flag_read_pfi == ERROR || flag_read_mki == ERROR ) {
       vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y, "Error");
       vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
       
@@ -853,7 +1361,7 @@ void DumpMenu_Check() {
       
       
    /// ERROR - NOT ENOUGH SPACE
-   } else if( filesize >= freespace ) { 
+   } else if( required_space >= freespace ) {
       vlf_texts[++t] = (VlfText)vlfGuiAddText(x, y, "Error");
       vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
       
@@ -861,7 +1369,7 @@ void DumpMenu_Check() {
       vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
       vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
       
-      vlf_texts[++t] = (VlfText)vlfGuiAddTextF(x, y+=20, "Another %s are needed.", PrintHumanReadable(filesize-freespace));
+      vlf_texts[++t] = (VlfText)vlfGuiAddTextF(x, y+=20, "Another %s are needed.", PrintHumanReadable(required_space-freespace));
       vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_CENTER);
       vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
       
@@ -1176,21 +1684,31 @@ void DumpMenu_Test() {
 }
 
 void DumpMenu_PreservationInfo() {
-   char *lines[] = {
+   char *multi[] = {
       "This mode saves both ISO9660 volumes (as they are physically",
       "located on the disc) decrypted in one file! The combined ISO is",
-      "for preservation only! For a usable ISO, dump USER separately.",
+      "for preservation only! For a usable ISO, dump 'USER' separately.",
       "",
       "UMDTool reads SYSTEM first, then USER.",
       "Open and close the UMD drive when prompted.",
       "",
-      "Save PFI, MKI and the log separately if needed."
+      "The ISO, PFI, MKI and log are saved automatically!"
    };
+   char *single[] = {
+      "",
+      "This mode saves the disc's single ISO9660 volume",
+      "'USER' as a valid ISO image file for later use.",
+      "",
+      "The ISO, PFI, MKI and log are saved automatically!"
+   };
+   char **lines = k_media_format_version == 1 ? multi : single;
+   unsigned int count = k_media_format_version == 1 ? sizeof(multi) / sizeof(multi[0]) :
+                                                      sizeof(single) / sizeof(single[0]);
 
    vlf_texts[0] = vlfGuiAddText(480/2, 50, "Full Disc Dump (Preservation Mode)");
    vlfGuiSetTextAlignment(vlf_texts[0], VLF_ALIGNMENT_CENTER);
 
-   for (unsigned int i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+   for (unsigned int i = 0; i < count; i++) {
       if (!lines[i][0])
          continue;
       vlf_texts[i + 1] = vlfGuiAddText(480/2, 86 + i * 18, lines[i]);
@@ -1217,7 +1735,8 @@ void DumpMenu(int select) {
                          //"Test", 
                            "Spock 4/5" };
                      
-   char *items_singl[] = { "Disc Data", // 'USER'
+   char *items_singl[] = { "'USER' Data", // the main and only volume
+                           "Full Disc (Preservation)", // USER ISO with PFI, MKI and log
                            "Media Key Index",
                            "Physical Format Info",
                          //"Primary Volume Desc.",
@@ -1572,7 +2091,144 @@ static int AppendMkiRegions(char *text, const char *label, unsigned char categor
    return len;
 }
 
-void PrepareDumpLog(const char *elapsed_time) {
+static void AppendDumpLog(int *length, const char *format, ...) {
+   size_t available = sizeof(dump_log_text) - *length;
+   if( available <= 1 )
+      return;
+
+   va_list args;
+   va_start(args, format);
+   int written = vsnprintf(dump_log_text + *length, available, format, args);
+   va_end(args);
+   if( written >= 0 )
+      *length += (size_t)written < available ? written : (int)(available - 1);
+}
+
+static void AppendDumpLogField(int *length, const char *label, const unsigned char *data, size_t size) {
+   const unsigned char *end = memchr(data, 0, size);
+   if( end != NULL )
+      size = end - data;
+   while( size && data[size - 1] == ' ' )
+      size--;
+
+   AppendDumpLog(length, " %s: ", label);
+   for( size_t i = 0; i < size && (size_t)*length < sizeof(dump_log_text) - 1; ++i )
+      dump_log_text[(*length)++] = data[i] < 0x20 || data[i] == 0x7F ? ' ' : data[i];
+   AppendDumpLog(length, "\r\n");
+}
+
+static void AppendDumpPvdApplicationUse(int *length, const unsigned char *data) {
+   unsigned char compact[512];
+   size_t used = 0;
+   for( size_t i = 0; i < sizeof(compact) && data[i] != 0; ++i ) {
+      unsigned char character = data[i];
+      if( character < 0x20 || character == 0x7F )
+         character = ' ';
+      if( character == ' ' && (used == 0 || compact[used - 1] == ' ') )
+         continue;
+      compact[used++] = character;
+   }
+   if( used )
+      AppendDumpLogField(length, "Application Use", compact, used);
+}
+
+static void AppendDumpPvdTime(int *length, const char *label, const unsigned char *data) {
+   ScePspDateTime time;
+   int offset;
+   if( !ParsePvdCreationTime(data, &time, &offset) )
+      return;
+
+   int absolute = offset < 0 ? -offset : offset;
+   AppendDumpLog(length, " %s: %04d-%02d-%02dT%02d:%02d:%02d.%02d%c%02d:%02d\r\n", label,
+                 time.year, time.month, time.day, time.hour, time.minute, time.second,
+                 (int)(time.microsecond / 10000), offset < 0 ? '-' : '+', absolute / 60, absolute % 60);
+}
+
+static void AppendDumpPvd(int *length, const unsigned char *pvd, const char *volume) {
+   AppendDumpLog(length, "\r\nPrimary Volume Descriptor (PVD)%s\r\n", volume);
+   if( !pvd[0] ) {
+      AppendDumpLog(length, " PVD unavailable for this dump.\r\n");
+      return;
+   }
+
+   AppendDumpLogField(length, "Standard Identifier", pvd + 1, 5);
+   AppendDumpLogField(length, "System Identifier", pvd + 0x08, 32);
+   AppendDumpLogField(length, "Volume Identifier", pvd + 0x28, 32);
+   AppendDumpLogField(length, "Volume Set Identifier", pvd + 0xBE, 128);
+   AppendDumpLogField(length, "Publisher", pvd + 0x13E, 128);
+   AppendDumpLogField(length, "Data Preparer", pvd + 0x1BE, 128);
+   AppendDumpLogField(length, "Application Identifier", pvd + 0x23E, 128);
+   if( pvd[883] >= 0x21 && pvd[883] <= 0x7E )
+      AppendDumpPvdApplicationUse(length, pvd + 883);
+
+   u32 sectors;
+   u16 block_size;
+   memcpy(&sectors, pvd + 0x50, sizeof(sectors));
+   memcpy(&block_size, pvd + 0x80, sizeof(block_size));
+   AppendDumpLog(length, " Volume Size: %u blocks (%llu bytes)\r\n", sectors,
+                 (unsigned long long)sectors * block_size);
+   AppendDumpLog(length, " Logical Block Size: %u bytes\r\n", (unsigned int)block_size);
+   AppendDumpPvdTime(length, "Created", pvd + 813);
+   AppendDumpPvdTime(length, "Modified", pvd + 830);
+   AppendDumpPvdTime(length, "Expires", pvd + 847);
+   AppendDumpPvdTime(length, "Effective", pvd + 864);
+}
+
+static void AppendDumpSfoEntries(int *length, const unsigned char *data, size_t size) {
+   const SFOHeader *header = (const SFOHeader *)data;
+   if( size < sizeof(*header) || header->signature != 0x46535000 || header->nitems < 0 ||
+       (size_t)header->nitems > (size - sizeof(*header)) / sizeof(SFODir) ||
+       header->fields_table_offs < sizeof(*header) + (size_t)header->nitems * sizeof(SFODir) ||
+       header->fields_table_offs > header->values_table_offs || header->values_table_offs > size ) {
+      AppendDumpLog(length, " Invalid SFO header.\r\n");
+      return;
+   }
+
+   const SFODir *entries = (const SFODir *)(data + sizeof(*header));
+   size_t key_size = header->values_table_offs - header->fields_table_offs;
+   size_t value_size = size - header->values_table_offs;
+   for( int i = 0; i < header->nitems; ++i ) {
+      const SFODir *entry = &entries[i];
+      if( entry->field_offs >= key_size )
+         continue;
+
+      const char *key = (const char *)data + header->fields_table_offs + entry->field_offs;
+      if( memchr(key, 0, key_size - entry->field_offs) == NULL )
+         continue;
+
+      u32 offset = ((u32)entry->unk4 << 16) | entry->val_offs;
+      if( offset > value_size || entry->unk2 > value_size - offset ) {
+         AppendDumpLog(length, " %s: Invalid field.\r\n", key);
+         continue;
+      }
+
+      const unsigned char *value = data + header->values_table_offs + offset;
+      if( entry->type == 2 ) {
+         AppendDumpLogField(length, key, value, entry->unk2);
+      } else if( entry->type == 4 && entry->unk2 == sizeof(u32) ) {
+         u32 number;
+         memcpy(&number, value, sizeof(number));
+         AppendDumpLog(length, " %s: %u\r\n", key, number);
+      } else {
+         AppendDumpLog(length, " %s: Data (%u bytes)\r\n", key, entry->unk2);
+      }
+   }
+}
+
+static void AppendDumpSfo(int *length) {
+   int found = 0;
+   for( unsigned int i = 0; i < sizeof(dump_sfo) / sizeof(dump_sfo[0]); ++i ) {
+      if( !dump_sfo[i].length )
+         continue;
+      found = 1;
+      AppendDumpLog(length, "\r\n%s\r\n", dump_sfo_files[i].disc_path);
+      AppendDumpSfoEntries(length, dump_sfo[i].data, dump_sfo[i].length);
+   }
+   if( !found )
+      AppendDumpLog(length, "\r\nNo SFO data was read.\r\n");
+}
+
+void PrepareDumpLog(const char *elapsed_time, int timestamp_result) {
    // Keep the completed dump's metadata available even if the UMD is removed.
    snprintf(dump_log_path, sizeof(dump_log_path), "%s", k_target);
    char *ext = strrchr(dump_log_path, '.');
@@ -1585,6 +2241,15 @@ void PrepareDumpLog(const char *elapsed_time) {
    ScePspDateTime time;
    sceRtcGetCurrentClockLocalTime(&time);
    int firmware = sceKernelDevkitVersion();
+
+   char username[128] = "";
+   int username_result = sceUtilityGetSystemParamString(PSP_SYSTEMPARAM_ID_STRING_NICKNAME,
+                                                       username, sizeof(username));
+   username[sizeof(username) - 1] = '\0';
+   for( char *p = username; *p; p++ ) {
+      if( *p == '\r' || *p == '\n' )
+         *p = ' ';
+   }
    
    PfiInfo pfi = GetPfiInfo();
 
@@ -1592,6 +2257,7 @@ void PrepareDumpLog(const char *elapsed_time) {
    len += sprintf(text + len, "%s v%i.%02i\r\n", module_info.modname, module_info.modversion[1], module_info.modversion[0]);
    len += sprintf(text + len, "Date: %04i-%02i-%02i %02i:%02i:%02i\r\n", time.year, time.month, time.day, time.hour, time.minute, time.second);
    len += sprintf(text + len, "PSP Model: %s%ig\r\n", k_model < 10 ? "0" : "", k_model + 1);
+   len += sprintf(text + len, "Username: %s\r\n", username_result == 0 && username[0] ? username : "Unavailable");
    len += sprintf(text + len, "Region: %s\r\n", GetPspRegionName(k_region_psp));
    len += sprintf(text + len, "Firmware: %i.%i%i\r\n", (firmware & 0xFF000000) >> 24, (firmware & 0x00FF0000) >> 16, (firmware & 0x0000FF00) >> 8);
    len += sprintf(text + len, "Drive Firmware: %.31s\r\n", k_umdfw);
@@ -1601,7 +2267,24 @@ void PrepareDumpLog(const char *elapsed_time) {
    len += sprintf(text + len, "Dump Size: %llu bytes (%s)\r\n", (unsigned long long)k_sectors_dumped * 0x800, PrintHumanReadable(k_sectors_dumped * 0x800));
    len += sprintf(text + len, "Dump Time: %s\r\n", elapsed_time);
    len += sprintf(text + len, "Dump CRC32: %08X\r\n", k_crc32);
+   if (timestamp_result < 0)
+      len += sprintf(text + len, "ISO File Timestamps: Could not set (0x%08X)\r\n", (unsigned int)timestamp_result);
    
+   len += sprintf(text + len, "\r\nMedia Key Index (MKI)\r\n");
+   if (flag_read_mki == DONE) {
+      len += sprintf(text + len, " Format Version: %d\r\n", GetMkiFormatVersion());
+      len += sprintf(text + len, " Key Entries: %u\r\n", (unsigned int)k_MKI[0xC]);
+      len += sprintf(text + len, " Disc MediaType: 0x%X\r\n", (unsigned int)k_media);
+      len += sprintf(text + len, " Disc RegionId: 0x%X\r\n", (unsigned int)k_region);
+      if (k_media_format_version == 1 && k_sectors_vol0 > 0)
+         len += sprintf(text + len, " Volume Transition: 0x%X\r\n", (unsigned int)k_sectors_vol0);
+      len += AppendMkiRegions(text + len, "Game", 0x00);
+      len += AppendMkiRegions(text + len, "Movie", 0x20);
+      len += AppendMkiRegions(text + len, "Audio", 0x10);
+   } else {
+      len += sprintf(text + len, " Unavailable\r\n");
+   }
+
    len += sprintf(text + len, "\r\nPhysical Format Information (PFI)\r\n");
    len += sprintf(text + len, " DiskType: %s\r\n", pfi.disk_type);
    len += sprintf(text + len, " StartingDataSector: 0x%X\r\n", pfi.starting_data_sector);
@@ -1619,21 +2302,15 @@ void PrepareDumpLog(const char *elapsed_time) {
    len += sprintf(text + len, " Total Sectors: 0x%X\r\n", pfi.total_sectors);
    len += sprintf(text + len, " Total Size: %llu bytes (%s)\r\n", (unsigned long long)pfi.total_size, PrintHumanReadable(pfi.total_size));
 
-   len += sprintf(text + len, "\r\nMedia Key Index (MKI)\r\n");
-   if (flag_read_mki == DONE) {
-      len += sprintf(text + len, " Format Version: %d\r\n", GetMkiFormatVersion());
-      len += sprintf(text + len, " Key Entries: %u\r\n", (unsigned int)k_MKI[0xC]);
-      len += sprintf(text + len, " Disc MediaType: 0x%X\r\n", (unsigned int)k_media);
-      len += sprintf(text + len, " Disc RegionId: 0x%X\r\n", (unsigned int)k_region);
-      if (k_media_format_version == 1 && k_sectors_vol0 > 0)
-         len += sprintf(text + len, " Volume Transition: 0x%X\r\n", (unsigned int)k_sectors_vol0);
-      len += AppendMkiRegions(text + len, "Game", 0x00);
-      len += AppendMkiRegions(text + len, "Movie", 0x20);
-      len += AppendMkiRegions(text + len, "Audio", 0x10);
+   if( dump_log_multi_volume ) {
+      AppendDumpPvd(&len, k_dump_log_pvd[0], " - SYSTEM");
+      AppendDumpPvd(&len, k_dump_log_pvd[1], " - USER");
    } else {
-      len += sprintf(text + len, " Unavailable\r\n");
+      AppendDumpPvd(&len, k_dump_log_pvd[0], "");
    }
 
+   AppendDumpSfo(&len);
+   dump_log_text[len] = '\0';
    dump_log_length = len;
 }
 
@@ -1648,13 +2325,23 @@ static int SaveDumpLog(void) {
 }
 
 int OnSaveDumpLog(void *param) {
-   if (mode != MENU_DUMP_SUCCESS)
+   if (mode != MENU_DUMP_SUCCESS || dump_preservation || triangle_action_handler != OnSaveDumpLog)
       return VLF_EV_RET_NOTHING;
 
    int saved = SaveDumpLog();
    if (save_log_status != NULL)
       vlfGuiSetText(save_log_status, saved ? "Logfile saved!" : "Could not save log!");
-   return VLF_EV_RET_REMOVE_EVENT;
+   if (!saved)
+      return VLF_EV_RET_REMOVE_EVENT;
+
+   if (vlf_texts[triangle_action_text_index] != NULL)
+      vlf_texts[triangle_action_text_index] = (VlfText)vlfGuiRemoveText(vlf_texts[triangle_action_text_index]);
+   if (triangle_action_icon != NULL) {
+      vlfGuiRemoveShadowedPicture(triangle_action_icon);
+      triangle_action_icon = NULL;
+   }
+   triangle_action_handler = NULL;
+   return VLF_EV_RET_REMOVE_EVENT | VLF_EV_RET_REMOVE_HANDLERS;
 }
 
 void INFO() { // System Information
@@ -1756,6 +2443,16 @@ void INFO() { // System Information
 	 
 
    
+   u64 free_bytes;
+   int result = ReadMemoryStickFreeSpace(&free_bytes);
+   vlf_texts[++t] = vlfGuiAddText(480/2 - 8, y+=32, "Free Space");
+   vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
+   vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_RIGHT);
+
+   vlf_texts[++t] = vlfGuiAddText(480/2 + 8, y, result >= 0 ? PrintHumanReadable(free_bytes) : "Unavailable");
+   vlfGuiSetTextFontSize(vlf_texts[t], TEXTSIZE_SMALL);
+   vlfGuiSetTextAlignment(vlf_texts[t], VLF_ALIGNMENT_LEFT);
+
    SetBottomDialog(0, 1, OnBackToMainMenu, 1); // only Circle
    SetFade();
 }
@@ -2373,6 +3070,7 @@ int OnChangeBackground() {
 }
 
 static void OpenSystemDumpSummary(void) {
+   flag_patch_spock9 = UNPATCH;
    if (k_first_lba > 0) { // USER volume mounted
       mode = MENU_DUMP_SYSTEM_SWAP;
       DumpMenu_Swap();
@@ -2387,7 +3085,29 @@ int OnDumpMenuSelect(int select) {
    
    SetWaitIcon(1);
 
-   if( k_media_format_version == 1 ) { // multi-volume disc
+   int multi_volume = k_media_format_version == 1;
+   int needs_fingerprint = multi_volume &&
+      (select == 2 || (select == 0 && k_first_lba > 0) || (select == 1 && k_first_lba == 0));
+   if( needs_fingerprint && (flag_validate != DONE || !CaptureSwapDiscFingerprint()) ) {
+      SetWaitIcon(0);
+      return VLF_EV_RET_NOTHING;
+   }
+
+   if( flag_validate == DONE && select >= 0 && select <= (multi_volume ? 2 : 1) )
+      BeginDumpLogMetadata(multi_volume);
+
+   if( select == (multi_volume ? 2 : 1) ) {
+      if( flag_validate == DONE ) {
+         ResetScreen();
+         vlfGuiCancelBottomDialog();
+         mode = MENU_DUMP_PRESERVATION_INFO;
+         DumpMenu_PreservationInfo();
+      }
+      SetWaitIcon(0);
+      return VLF_EV_RET_NOTHING;
+   }
+
+   if( multi_volume ) {
       switch( select ) {
          case 0: // SYSTEM volume
             if( flag_validate == DONE ) {
@@ -2397,14 +3117,6 @@ int OnDumpMenuSelect(int select) {
                OpenSystemDumpSummary();
             } break;
 
-         case 2: // full-disc preservation
-            if( flag_validate == DONE ) {
-               ResetScreen();
-               vlfGuiCancelBottomDialog();
-               mode = MENU_DUMP_PRESERVATION_INFO;
-               DumpMenu_PreservationInfo();
-            } break;
-            
          case 1: // USER volume
             if( flag_validate == DONE ) { // SFO not read in yet!
                ResetScreen();
@@ -2452,16 +3164,14 @@ int OnDumpMenuSelect(int select) {
    } else { // Single-volume disc
       switch( select ) {
          case 0: // USER volume
-         //case 1: // full-disc preservation
             if( flag_validate == DONE ) {
-               //dump_preservation = (select == 1);
                ResetScreen();
                vlfGuiCancelBottomDialog();
-               mode = MENU_DUMP_SUMMARY; // mode = MENU_DUMP_FULL;
-               DumpMenu_Check(); // DumpMenu_Summary();
+               mode = MENU_DUMP_SUMMARY;
+               DumpMenu_Check();
             } break;
             
-         case 1: // MKI
+         case 2: // MKI
             if( flag_read_mki == DONE ) {
                ResetScreen();
                vlfGuiCancelBottomDialog();
@@ -2469,7 +3179,7 @@ int OnDumpMenuSelect(int select) {
                DumpMenu_Mki(0);
             } break;
             
-         case 2: // PFI
+         case 3: // PFI
             if( flag_read_pfi == DONE ) {
 			   ResetScreen();
                vlfGuiCancelBottomDialog();
@@ -2484,7 +3194,7 @@ int OnDumpMenuSelect(int select) {
             DumpMenu_Test();
             break; */
             
-         case 3: // SPOCK 
+         case 4: // SPOCK
             ResetScreen();
             vlfGuiCancelBottomDialog();
             mode = MENU_DUMP_SPOCK;
@@ -2648,7 +3358,12 @@ int OnBackToDumpMenu(int enter) {
             ResetScreen();
             vlfGuiCancelBottomDialog();
             dump_preservation = 1;
-            OpenSystemDumpSummary();
+            if( DUMP_FULL ) {
+               OpenSystemDumpSummary();
+            } else {
+               mode = MENU_DUMP_SUMMARY;
+               DumpMenu_Check();
+            }
             break;
 
          case MENU_DUMP_SUMMARY: 
@@ -2657,8 +3372,9 @@ int OnBackToDumpMenu(int enter) {
             mode = MENU_DUMP_PROGRESS;
             k_full_stage = DUMP_FULL ? 1 : 0; // full dump = SYSTEM volume now, USER volume after the swap
             dump_started_at = sceKernelGetSystemTimeWide();
-            flag_dump_umd = START;
-            DumpInProgress();
+            dump_show_details = 0;
+            snprintf(dump_output_path, sizeof(dump_output_path), "%s%s%s.iso", k_targetpath, k_targetname, DUMP_SUFFIX);
+            StartDumpStage();
             break;
             
          case MENU_DUMP_MKI: 
@@ -2715,27 +3431,52 @@ int OnBackToDumpMenu(int enter) {
    return VLF_EV_RET_NOTHING;
 }
 
+static void ShowMetadataDumpResult(void) {
+   if( metadata_dialog_page == MENU_MAIN )
+      return;
+
+   int pfi = metadata_dialog_page == MENU_PFI;
+   int result = pfi ? flag_dump_pfi : flag_dump_mki;
+   if( metadata_dialog_has_storage && (result == START || result == INPROGRESS) )
+      return;
+
+   const char *type = pfi ? "PFI" : "MKI";
+   char message[512];
+   if( !metadata_dialog_has_storage )
+      snprintf(message, sizeof(message), "Could not save %s.\nNo Memory Stick inserted.", type);
+   else if( result == DONE )
+      snprintf(message, sizeof(message), "The %s was saved to:\n\n%s", type, k_metadata_dump_path);
+   else
+      snprintf(message, sizeof(message), "Could not save the %s file.", type);
+
+   SetWaitIcon(0);
+   vlfGuiMessageDialog(message, VLF_MD_TYPE_NORMAL | VLF_MD_BUTTONS_NONE);
+   metadata_dialog_page = MENU_MAIN;
+}
+
 int OnBackToMainMenu(int enter) {
-   if( enter && (umd_suspending || umd_resume_done != umd_resume_generation) )
+   if( metadata_dialog_page != MENU_MAIN ||
+       (enter && (umd_suspending || umd_resume_done != umd_resume_generation)) )
       return VLF_EV_RET_NOTHING;
+
+   if( enter && (mode == MENU_PFI || mode == MENU_MKI) ) {
+      metadata_dialog_page = mode;
+      metadata_dialog_has_storage = STATUS_MST;
+      if( metadata_dialog_has_storage ) {
+         SetWaitIcon(1);
+         if( mode == MENU_PFI )
+            flag_dump_pfi = START;
+         else
+            flag_dump_mki = START;
+      }
+      return VLF_EV_RET_NOTHING;
+   }
 
    SetWaitIcon(1); 
    
    if( enter ) { // Confirm pressed
       if( mode == MENU_PVD && STATUS_MST ) {
          flag_dump_pvd = START; // trigger PVD dump
-      }
-      if( mode == MENU_PFI && STATUS_MST ) {
-         flag_dump_pfi = START; // trigger PFI dump
-         ResetScreen();
-         vlfGuiCancelBottomDialog();
-         DumpMenu_Pfi(1); // directly to dumping
-      }
-      if( mode == MENU_MKI && STATUS_MST ) {
-         flag_dump_mki = START; // trigger MKI dump
-         ResetScreen();
-         vlfGuiCancelBottomDialog();
-         DumpMenu_Mki(1); // directly to dumping
       }
    }
    
@@ -3036,6 +3777,7 @@ static int UmdReadyAfterResume(u64 *datasize) {
 
 int app_main(int argc, char *argv[]) {
    int ret = -1;
+   int umd_was_present = 0;
    u64 datasize = 0;
    
    /// firmware check
@@ -3116,6 +3858,8 @@ int app_main(int argc, char *argv[]) {
       if( !umd_ready || umd_suspending || umd_resume_done != umd_resume_generation )
          continue;
 
+      ShowMetadataDumpResult();
+
       /// in-case memory stick was ejected. Reload pictures here (such a rare case though)
       if( mode == MENU_MAIN ) {
          if( logo == NULL && DoesFileExist("resources/logo.png") )
@@ -3126,8 +3870,9 @@ int app_main(int argc, char *argv[]) {
      
       /// UMD physically inserted (detect switch is pressed)
       if( sceUmdCheckMedium() ) {
-   
-         flag_reset = NOTRUN; // 
+         umd_was_present = 1;
+         if( flag_reset == DONE )
+            flag_reset = NOTRUN;
          
          ret = sceUmdGetDriveStat();
          //sprintf(textbuffer1, "0x%X ->", ret); 
@@ -3296,26 +4041,40 @@ int app_main(int argc, char *argv[]) {
                /************************************************************************************/
       
                /// Process - Switching mounted volumes
-               if( mode == MENU_DUMP_SYSTEM_SWAP && k_first_lba == 0 && STATUS_UMD == 2 && STATUS_MST ) { // wait for all conditions
-                  ResetScreen();
-                  vlfGuiCancelBottomDialog();
-                  mode = MENU_DUMP_SUMMARY;
-                  DumpMenu_Check();
-               }
-               if( mode == MENU_DUMP_USER_SWAP && k_first_lba > 0 && STATUS_UMD == 2 && STATUS_MST ) { // wait for all conditions
-                  ResetScreen();
-                  vlfGuiCancelBottomDialog();
-                  if( k_full_stage == 2 ) {
-                     mode = MENU_DUMP_PROGRESS;
-                     flag_dump_umd = START;
-                     DumpInProgress();
-                  } else {
-                     mode = MENU_DUMP_SUMMARY; 
-                     DumpMenu_Check();
+               if( mode == MENU_DUMP_SYSTEM_SWAP || mode == MENU_DUMP_USER_SWAP ) {
+                  int user_volume = mode == MENU_DUMP_USER_SWAP;
+                  if( k_media_format_version == 0 ) {
+                     sprintf(swapbuffer, "Wrong UMD. Reinsert the original disc.");
+                  } else if( flag_reset != START && flag_reset != INPROGRESS &&
+                             flag_read_mki == DONE && flag_read_pfi == DONE ) {
+                     if( !SwapDiscFingerprintMatches() ) {
+                        sprintf(swapbuffer, "Wrong UMD. Reinsert the original disc.");
+                     } else if( flag_validate == DONE &&
+                                (flag_read_pvd == ERROR || (flag_read_pvd == DONE && flag_content == DONE)) ) {
+                        CaptureDumpLogPvd();
+                        CaptureDumpLogSfo();
+
+                        int expected_lba = user_volume ? k_sectors_vol0 : 0;
+                        if( STATUS_MST && k_first_lba == expected_lba ) {
+                           int resume_full_dump = user_volume && k_full_stage == 2;
+                           ClearScreen(resume_full_dump);
+                           vlfGuiCancelBottomDialog();
+                           if( resume_full_dump ) {
+                              mode = MENU_DUMP_PROGRESS;
+                              StartDumpStage();
+                           } else {
+                              mode = MENU_DUMP_SUMMARY;
+                              DumpMenu_Check();
+                           }
+                        } else if( !STATUS_MST ) {
+                           sprintf(swapbuffer, "No Memory Stick inserted.");
+                        } else {
+                           sprintf(swapbuffer, "Waiting for UMD..");
+                        }
+                     }
                   }
                }
-            
-          
+
                /// Process - refresh Summary Page(s) (in case user got there before SFO or even PVD was read in) aka STATUS_UMD != 2
                if( STATUS_UMD == 2 && (mode == MENU_DUMP_SUMMARY || mode == MENU_DUMP_MKI || mode == MENU_DUMP_PFI) ) {
                   if( summary_status == 1 ) { // TODO what if the user even started dumping already?!
@@ -3344,34 +4103,29 @@ int app_main(int argc, char *argv[]) {
             
                /// Process - Dumping
                if( mode == MENU_DUMP_PROGRESS ) {
-                  if( flag_dump_umd == INPROGRESS ) { // dumping in progress - calc stuff
-                     int percent = ((100 * k_sectors_dumped) / (DUMP_FULL ? k_sectors : (k_media_format_version ? (k_first_lba ? k_sectors_vol1 : k_sectors_vol0) : k_sectors)));
-                     if( !DUMP_FULL && *(int*)&k_pvd[0] == 0x30444301 ) // actually use PVD size if available
-                        percent = ((100 * k_sectors_dumped) / *(int*)&k_pvd[0x50]); 
-                     if(vlf_progresstext != NULL) { //                       
-                        //vlfGuiSetTextF(vlf_progresstext, "Dumping sector %X of %X...", k_sectors_dumped, (k_media_format_version ? (k_first_lba ? k_sectors_vol1 : k_sectors_vol0) : k_sectors));
-                        //vlfGuiSetText(vlf_progresstext, "Dumping...");
-                        //vlfGuiSetText(vlf_progresstext, "Dumping...\nDo not turn off the power, disconnect\nthe AC adaptor or remove the\nMemory Stick.");
-                        vlfGuiSetTextF(vlf_progresstext, "Dumping sector 0x%X ...", DUMP_FULL ? k_sectors_dumped : k_first_lba + k_sectors_dumped); // (full dump counts across both volumes)
-                     }
-                 
-                     if(vlf_progresspercent != NULL)
-                       vlfGuiSetTextF(vlf_progresspercent, "%d%% (%s)", percent, PrintHumanReadable(k_sectors_dumped * 0x800));
-                 
-                     if(vlf_progressbar != NULL) 
-                       vlfGuiProgressBarSetProgress(vlf_progressbar, percent);               
-                 
+                  if( flag_dump_umd == START || flag_dump_umd == INPROGRESS ) {
+                     UpdateDumpProgress();
+                  } else if( flag_dump_umd == DISC_MISMATCH ) {
+                     ClearScreen(1);
+                     vlfGuiCancelBottomDialog();
+                     SetDumpProgressBarHidden(1);
+                     flag_dump_umd = NOTRUN;
+                     mode = MENU_DUMP_USER_SWAP;
+                     DumpMenu_Swap();
+                     sprintf(swapbuffer, "Wrong UMD. Reinsert the original disc.");
                   } else if( flag_dump_umd == ERROR ) { 
                      ResetScreen();
                      vlfGuiCancelBottomDialog();
                      DumpFailed();
                      flag_dump_umd = NOTRUN;
                  
-                  } else if( flag_dump_umd == DONE ) { 
-                     ResetScreen();
+                  } else if( flag_dump_umd == DONE ) {
+                     CaptureDumpLogSfo();
+                     ClearScreen(k_full_stage == 2);
                      vlfGuiCancelBottomDialog();
                      flag_dump_umd = NOTRUN;
                      if( k_full_stage == 2 ) { // full-disc preservation, ask for the switch to the USER volume
+                        SetDumpProgressBarHidden(1);
                         mode = MENU_DUMP_USER_SWAP;
                         flag_patch_spock9 = PATCH;
                         DumpMenu_Swap();
@@ -3393,8 +4147,11 @@ int app_main(int argc, char *argv[]) {
          //if( STATUS_UMD ) // only once
          //   previousumd = k_sectors; // backup for swap screen error detection
          
-         if( flag_reset == NOTRUN ) // .. trigger reset once
+         if( umd_was_present && mode != MENU_DUMP_USER_SWAP && mode != MENU_DUMP_SYSTEM_SWAP )
+            disc_removed = 1;
+         else if( flag_reset == NOTRUN )
             flag_reset = START;
+         umd_was_present = 0;
                      
             
          /// Process - exit menus
@@ -3477,12 +4234,12 @@ int app_main(int argc, char *argv[]) {
          char *dumpmenu[] = { "* Dump the 'USER' Volume data in ISO format", // Single-volume disc
                               "* Dump the 'SYSTEM' Volume data in ISO format", // Multi-volume disc
                               "* Dump the 'USER' Volume data in ISO format", // Multi-volume disc
-                              "* Dump the whole disc as one file for preservation", // full-disc preservation
+                              "* Dump the whole disc including PFI, MKI and log automatically", // full-disc preservation
                               "* Dump the discs MediaKeyIndex to binary file", // MKI
                               "* Dump the discs PhysicalFormatInfo to binary file", // PFI
                               "* Display Spock related session information" }; // Spock 4/5
              
-         int option = (k_media_format_version == 0 ? (vlfGuiCentralMenuSelection() == 0 ? 0 : vlfGuiCentralMenuSelection() + 3 ) // single
+         int option = (k_media_format_version == 0 ? (vlfGuiCentralMenuSelection() == 0 ? 0 : vlfGuiCentralMenuSelection() + 2 ) // single
                                                    : vlfGuiCentralMenuSelection() + 1 ); // multi
          vlfGuiSetText(vlf_text_description, dumpmenu[option]);
          vlfGuiSetTextFontSize(vlf_text_description, TEXTSIZE_SMALL);
@@ -3497,7 +4254,7 @@ int app_main(int argc, char *argv[]) {
          STATUS_MST = 1;
       } else { 
          if( STATUS_MST == 1 ) {// once (stick was just ejected)
-            if( flag_dump_umd == INPROGRESS ) // abort if memorystick ejected while dumping
+            if( flag_dump_umd == START || flag_dump_umd == INPROGRESS ) // abort if memorystick ejected while dumping
                flag_dump_umd = ERROR; 
          }
          sprintf(textbuffer2, "No MemoryStick inserted."); 

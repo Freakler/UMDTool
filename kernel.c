@@ -34,7 +34,8 @@ enum { // (copy from main.h)
    INPROGRESS,
    ABORT,
    ERROR,
-   DONE
+   DONE,
+   DISC_MISMATCH
 }; 
 
 enum { 
@@ -43,8 +44,10 @@ enum {
 }; 
 
 extern char app_path[];
-extern int flag_init, flag_getinfo, flag_validate, flag_content, flag_read_pvd, flag_read_spk, flag_dump_pvd, flag_dump_umd, flag_read_pfi, flag_dump_pfi, flag_read_mki, flag_dump_mki, flag_sfo, flag_reset, flag_exit, flag_patch_spock9;
-extern volatile int umd_suspending;
+extern int flag_init, flag_getinfo, flag_validate, flag_content, flag_read_pvd, flag_read_spk, flag_dump_pvd, flag_read_pfi, flag_read_mki, flag_sfo, flag_exit;
+extern int dump_preservation;
+extern volatile int umd_suspending, flag_dump_umd, flag_dump_pfi, flag_dump_mki;
+extern volatile int flag_reset, flag_patch_spock9, disc_removed;
 extern volatile unsigned int umd_resume_generation, umd_resume_request, umd_resume_done;
 
 #ifdef DEBUG
@@ -100,6 +103,7 @@ char k_targetpath[256] = "ms0:/ISO/";
 char k_targetname[256] = "UMD9660";
 char k_target[1024] = "";
 char k_temptarget[1024] = "";
+char k_metadata_dump_path[1024];
 
 int k_error = -1;
 int k_model = -1;
@@ -118,7 +122,7 @@ int k_layer1 = -1;
 int k_media_format_version = -1;
 int k_sectors_vol0 = -1;
 int k_sectors_vol1 = -1;
-int k_sectors_dumped = 0;
+volatile int k_sectors_dumped, k_dump_total_sectors;
 int k_full_stage = 0;
 unsigned int k_full_system_sectors = 0;
 int k_test = -1;
@@ -136,6 +140,8 @@ char k_pvd_key[32] = {0};
 char k_pvd_cat[16] = {0};
          
 unsigned char pvd_VolumeCreationDateTime[17] = {0};
+unsigned char k_dump_pvd_created[17];
+unsigned char k_dump_log_pvd[2][2048];
 unsigned char pvd_ApplicationUsed[512] = {0};
 
 unsigned char xfer0[0x800] __attribute__ ((aligned(64)));
@@ -603,10 +609,40 @@ void ValidateUMD() {
   flag_validate = ERROR;
 }
 
+static void CopyPvdField(char *target, size_t capacity, const unsigned char *start, const unsigned char *end) {
+  while( end > start && end[-1] == ' ' )
+    end--;
+  size_t length = end - start;
+  if( length >= capacity )
+    length = capacity - 1;
+  memcpy(target, start, length);
+  target[length] = 0;
+}
+
+static void ReadPvdApplicationUse(void) {
+  const unsigned char *start = pvd_ApplicationUsed;
+  const unsigned char *end = memchr(start, 0, sizeof(pvd_ApplicationUsed));
+  if( end == NULL )
+    end = start + sizeof(pvd_ApplicationUsed);
+
+  k_pvd_titleid[0] = k_pvd_key[0] = k_pvd_cat[0] = 0;
+  const unsigned char *first = memchr(start, '|', end - start);
+  if( first == NULL )
+    return;
+  const unsigned char *second = memchr(first + 1, '|', end - (first + 1));
+  if( second == NULL )
+    return;
+
+  const unsigned char *category_end = memchr(second + 1, ' ', end - (second + 1));
+  CopyPvdField(k_pvd_titleid, sizeof(k_pvd_titleid), start, first);
+  CopyPvdField(k_pvd_key, sizeof(k_pvd_key), first + 1, second);
+  CopyPvdField(k_pvd_cat, sizeof(k_pvd_cat), second + 1, category_end != NULL ? category_end : end);
+}
+
 void ReadPVD() {
   flag_read_pvd = INPROGRESS;
   
-  int ret, i, j;
+  int ret;
   AtaParams ata_params;
   
   _sceSysregAtaBusClockEnable(); // init spock
@@ -632,7 +668,7 @@ void ReadPVD() {
   } 
       
   ////////////// https://wiki.osdev.org/ISO_9660 /////////////////////////////
-  if( xfer1[0] == 0x1 && xfer1[1] == 'C' && xfer1[2] == 'D' ) { // PVD start
+  if( xfer1[0] == 0x1 && memcmp(xfer1 + 1, "CD001", 5) == 0 ) {
     memcpy(k_pvd, &xfer1, 2048);
     memcpy(pvd_VolumeCreationDateTime, &xfer1[813], 17);
     memcpy(pvd_ApplicationUsed, &xfer1[883], 512);
@@ -643,32 +679,8 @@ void ReadPVD() {
     sprintf(k_pvd_datetime, "%c%c%c%c-%c%c-%c%c %c%c:%c%c", pvd_VolumeCreationDateTime[0], pvd_VolumeCreationDateTime[1], pvd_VolumeCreationDateTime[2], pvd_VolumeCreationDateTime[3], pvd_VolumeCreationDateTime[4], pvd_VolumeCreationDateTime[5], pvd_VolumeCreationDateTime[6], pvd_VolumeCreationDateTime[7], pvd_VolumeCreationDateTime[8], pvd_VolumeCreationDateTime[9], pvd_VolumeCreationDateTime[10], pvd_VolumeCreationDateTime[11]);
       
     
-    /// TITLE
-    i = 0, j = 0;
-    while( pvd_ApplicationUsed[i] != '|' ) {
-      k_pvd_titleid[j++] = pvd_ApplicationUsed[i++];
-    }
-    for(j = strlen(k_pvd_titleid); j > 0; j--) { // cut trailing whitespaces in title-"ID" (movies love to do that)
-      if(k_pvd_titleid[j] == 0x20 || k_pvd_titleid[j] == 0)
-         k_pvd_titleid[j] = 0;
-      else break;
-    }
-    
-	
-    /// KEY
-    i++, j = 0;
-    while( pvd_ApplicationUsed[i] != '|') {
-      k_pvd_key[j++] = pvd_ApplicationUsed[i++];
-    }
-    
-	
-    /// CAT
-    i++, j = 0;
-    while( pvd_ApplicationUsed[i] != ' ') {
-      k_pvd_cat[j++] = pvd_ApplicationUsed[i++];
-    }
-    
-      
+    ReadPvdApplicationUse();
+
     #ifdef DEBUG
     sprintf(debugbuffer1, "%s | %s | %s", k_pvd_titleid, k_pvd_key, k_pvd_cat); 
     #endif
@@ -809,31 +821,36 @@ void ReadMki() {
    flag_read_mki = ERROR;
 }
 
-void DumpMki() {
+static int SaveDiscMetadata(const void *data, int size, const char *suffix, int preservation) {
+   k_tbl->KernelIOMkdir("ms0:/ISO", 0777);
+   k_tbl->KernelIOMkdir("ms0:/ISO/VIDEO", 0777);
+
+   char *target = k_metadata_dump_path;
+   if( preservation || (flag_sfo == DONE && k_targetname[0] != 0) )
+      snprintf(target, sizeof(k_metadata_dump_path), "%s%s_%s.bin", k_targetpath, k_targetname, suffix);
+   else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 )
+      snprintf(target, sizeof(k_metadata_dump_path), "%s%s_%s_%s.bin", k_targetpath, k_pvd_titleid, k_pvd_key, suffix);
+   else
+      snprintf(target, sizeof(k_metadata_dump_path), "ms0:/ISO/UMD9660_%s.bin", suffix);
+
+   SceUID fd = k_tbl->KernelIOOpen(target, PSP_O_CREAT | PSP_O_WRONLY | PSP_O_TRUNC, 0777);
+   if( fd < 0 )
+      return fd;
+
+   int written = k_tbl->KernelIOWrite(fd, data, size);
+   int closed = k_tbl->KernelIOClose(fd);
+   if( written != size || closed < 0 ) {
+      k_tbl->KernelIORemove(target);
+      return written < 0 ? written : (closed < 0 ? closed : -1);
+   }
+   return 0;
+}
+
+static int DumpMki(int preservation) {
    flag_dump_mki = INPROGRESS;
-    
-   k_tbl->KernelIOMkdir("ms0:/ISO", 0777); // if not there yet
-   k_tbl->KernelIOMkdir("ms0:/ISO/VIDEO", 0777); // if not there yet
-  
-   if( flag_read_mki == DONE ) {
-      char mkitarget[1024] = {0};
-      if( flag_sfo == DONE && k_targetname[0] != 0 ) { // SFO info
-         sprintf(mkitarget, "%s%s_MKI.bin", k_targetpath, k_targetname);
-		
-      } else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 ) { // fallback PVD info
-         sprintf(mkitarget, "%s%s_%s_MKI.bin", k_targetpath, k_pvd_titleid, k_pvd_key);
-		
-      } else sprintf(mkitarget, "ms0:/ISO/UMD9660_MKI.bin"); // fallback default
-    
-      SceUID fd = k_tbl->KernelIOOpen(mkitarget, PSP_O_CREAT | PSP_O_WRONLY, 0777);
-      if (fd >= 0) {
-        //k_tbl->KernelIOWrite(fd, MKI, 0x800 * 8); // 0x800 is umd_sector_size
-        k_tbl->KernelIOWrite(fd, k_MKI, 0x800 * 8); // 0x800 is umd_sector_size
-        k_tbl->KernelIOClose(fd);
-       flag_dump_mki = DONE;
-       return;
-      } else flag_dump_mki = ERROR;
-   } else flag_dump_mki = ERROR;
+   int result = flag_read_mki == DONE ? SaveDiscMetadata(k_MKI, sizeof(k_MKI), "MKI", preservation) : -1;
+   flag_dump_mki = result == 0 ? DONE : ERROR;
+   return result;
 }
 
 void ReadPfi() {
@@ -858,32 +875,11 @@ void ReadPfi() {
    flag_read_pfi = DONE;
 }
 
-void DumpPfi() {
+static int DumpPfi(int preservation) {
    flag_dump_pfi = INPROGRESS;
-   
-   k_tbl->KernelIOMkdir("ms0:/ISO", 0777); // if not there yet
-   k_tbl->KernelIOMkdir("ms0:/ISO/VIDEO", 0777); // if not there yet
-  
-   if( flag_read_pfi == DONE ) {
-      char pfitarget[1024] = {0};
-      if( flag_sfo == DONE && k_targetname[0] != 0 ) { // SFO info
-         sprintf(pfitarget, "%s%s_PFI.bin", k_targetpath, k_targetname);
-		
-      } else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 ) { // fallback PVD info
-         sprintf(pfitarget, "%s%s_%s_PFI.bin", k_targetpath, k_pvd_titleid, k_pvd_key);
-		 
-      } else sprintf(pfitarget, "ms0:/ISO/UMD9660_PFI.bin"); // fallback default
-      
-      
-      SceUID fd = k_tbl->KernelIOOpen(pfitarget, PSP_O_CREAT | PSP_O_WRONLY, 0777);
-      if (fd >= 0) {
-         // k_tbl->KernelIOWrite(fd, &PFI[16], 0x800); // 0x800 is umd_sector_size
-         k_tbl->KernelIOWrite(fd, &k_PFI, 0x800); // 0x800 is umd_sector_size
-         k_tbl->KernelIOClose(fd);
-         flag_dump_pfi = DONE;
-         return;
-      } flag_dump_pfi = ERROR;
-   } flag_dump_pfi = ERROR;
+   int result = flag_read_pfi == DONE ? SaveDiscMetadata(k_PFI, 0x800, "PFI", preservation) : -1;
+   flag_dump_pfi = result == 0 ? DONE : ERROR;
+   return result;
 }
  
 void ReadSpock45() {
@@ -898,6 +894,8 @@ void ReadSpock45() {
    flag_read_spk = DONE;
 }
 
+static int spock9_user_volume_patched;
+
 void PatchSpock9() {
   if( flag_patch_spock9 == PATCH ) {
     int appli_type = _sceKernelApplicationType();
@@ -908,12 +906,55 @@ void PatchSpock9() {
     value = (value & 0xFFFF0000) | (appli_type & 0xFFFF);
     //printf("New value  = 0x%08x\n", value);
     *(unsigned int*)(_sceUmdExecRead10Cmd - 0x4930) = value;
+    spock9_user_volume_patched = 1;
   }
   
-  if( flag_patch_spock9 == UNPATCH ) 
+  if( flag_patch_spock9 == UNPATCH && spock9_user_volume_patched ) {
     *(unsigned int*)(_sceUmdExecRead10Cmd - 0x4930) = 0x240C0100;
+    spock9_user_volume_patched = 0;
+  }
   
   flag_patch_spock9 = DONE;
+}
+
+enum {
+  DISC_ID_PFI_SIZE = 0x12,
+  DISC_ID_MAX_MKI_SIZE = 0x10 + 0xFF * 0x18 + 0x10 + 4
+};
+
+static struct {
+  unsigned char pfi[DISC_ID_PFI_SIZE];
+  unsigned char mki[DISC_ID_MAX_MKI_SIZE];
+  size_t mki_size;
+  int transition;
+} swap_disc;
+
+static size_t CurrentDiscIdentitySize(void) {
+  if( flag_reset == START || flag_reset == INPROGRESS || disc_removed ||
+      flag_getinfo != DONE || flag_read_pfi != DONE || flag_read_mki != DONE ||
+      k_media_format_version != 1 || k_MKI[0x02] != 1 || k_sectors_vol0 <= 0 )
+    return 0;
+
+  // Compare the MKI header, entries and volume layout, and omit unused padding.
+  return 0x10 + k_MKI[0x0C] * 0x18 + 0x10 + 4;
+}
+
+int CaptureSwapDiscFingerprint(void) {
+  swap_disc.mki_size = CurrentDiscIdentitySize();
+  if( !swap_disc.mki_size )
+    return 0;
+
+  swap_disc.transition = k_sectors_vol0;
+  memcpy(swap_disc.pfi, k_PFI, sizeof(swap_disc.pfi));
+  memcpy(swap_disc.mki, k_MKI, swap_disc.mki_size);
+  return 1;
+}
+
+int SwapDiscFingerprintMatches(void) {
+  size_t size = CurrentDiscIdentitySize();
+  return size != 0 && size == swap_disc.mki_size && k_sectors_vol0 == swap_disc.transition &&
+         memcmp(swap_disc.pfi, k_PFI, sizeof(swap_disc.pfi)) == 0 &&
+         memcmp(swap_disc.mki, k_MKI, size) == 0;
 }
 
 static void FullDumpAbort() {
@@ -921,12 +962,41 @@ static void FullDumpAbort() {
   k_full_stage = 0;
 }
 
+void CaptureDumpLogPvd(void) {
+  int slot = k_media_format_version == 1 && k_first_lba > 0;
+  if( flag_read_pvd == DONE && !k_dump_log_pvd[slot][0] )
+    memcpy(k_dump_log_pvd[slot], k_pvd, sizeof(k_pvd));
+}
+
 void DumpDisc() {
-  flag_dump_umd = INPROGRESS;
-  
-  int ret;   
-  AtaParams ata_params;
   int full_stage = k_full_stage;
+  if( full_stage == 2 && (!SwapDiscFingerprintMatches() || k_first_lba <= 0 ||
+                           (u32)k_first_lba != k_full_system_sectors) ) {
+    flag_dump_umd = DISC_MISMATCH;
+    return;
+  }
+
+  CaptureDumpLogPvd();
+
+  if( dump_preservation && full_stage != 2 ) {
+    int result = DumpPfi(1);
+    if( result == 0 && flag_dump_umd == START && !disc_removed )
+      result = DumpMki(1);
+
+    if( result < 0 || flag_dump_umd != START || disc_removed ) {
+      FullDumpAbort();
+      if( flag_dump_umd == START ) {
+        k_error = disc_removed ? -45 : result;
+        flag_dump_umd = ERROR;
+      }
+      return;
+    }
+  }
+
+  flag_dump_umd = INPROGRESS;
+
+  int ret;
+  AtaParams ata_params;
   
   _sceSysregAtaBusClockEnable(); // init spock
   _sceAtaDriveReset(); // reset
@@ -987,18 +1057,11 @@ void DumpDisc() {
   memset(&ata_params, 0, sizeof(AtaParams));
   ata_params.len = 4;
   
-  if( full_stage == 2 ) { // continue in the .part file of stage 1
-    if( k_first_lba <= 0 || (u32)k_first_lba != k_full_system_sectors ) {
-      FullDumpAbort();
-      flag_dump_umd = ERROR;
-      k_error = -3;
-      return; //goto IdleLoop;
-    }
-  } else {
+  if( full_stage != 2 ) {
     if( full_stage == 1 ) // full-disc preservation uses no volume suffix
       sprintf(k_target, "%s%s.iso", k_targetpath, k_targetname);
     else 
-      sprintf(k_target, "%s%s%s.iso", k_targetpath, k_targetname, k_media_format_version ? (k_first_lba ? "_vol1" : "_vol0") : "");
+      sprintf(k_target, "%s%s%s.iso", k_targetpath, k_targetname, k_media_format_version ? (k_first_lba ? "_USER" : "_SYSTEM") : ""); //  "_vol1" : "_vol0"
     sprintf(k_temptarget, "%s%s.part", k_targetpath, "UMD9660"); // will be renamed on success
     
     k_tbl->KernelIORemove(k_target); // existing .iso
@@ -1025,7 +1088,9 @@ void DumpDisc() {
   int mode = 0b010; // bit 0 enables xfer0, bit 1 enables xfer1, bit 2 enables xfer2
   u32 lba = 0;
   u32 steps = 1;
-  k_sectors_dumped = (full_stage == 2) ? k_full_system_sectors : 0; // progress of a full dump covers both volumes
+  k_sectors_dumped = (full_stage == 2) ? k_full_system_sectors : 0;
+  // Stage 1 can estimate the whole disc. Stage 2 knows the final USER extent.
+  k_dump_total_sectors = full_stage == 1 ? k_sectors : ENDSECTOR - (full_stage == 2 ? 0 : k_first_lba);
 
   for (lba = k_first_lba; lba < ENDSECTOR; ) { // lba+=4
     steps = 1; // only one sector 
@@ -1048,14 +1113,13 @@ void DumpDisc() {
     ata_params.lba = lba;
     ata_params.len = steps;
    
-    k_sectors_dumped += steps;
-    
-    if( flag_dump_umd == ABORT || flag_dump_umd == ERROR ) {
+    if( disc_removed || flag_dump_umd == ABORT || flag_dump_umd == ERROR ) {
       k_tbl->KernelIOClose(fd);
       k_tbl->KernelIORemove(k_temptarget); // delete .part file
       k_full_stage = 0;
-      if( flag_dump_umd == ABORT ) k_error = 0; // user aborted (by pressing back)
-      if( flag_dump_umd == ERROR ) k_error = -2; // app aborted (eg. memory stick ejected)
+      if( disc_removed ) k_error = -45;
+      else if( flag_dump_umd == ABORT ) k_error = 0;
+      else if( flag_dump_umd == ERROR ) k_error = -2; // Memory Stick ejected
       return; //goto IdleLoop;
     }
 
@@ -1086,20 +1150,30 @@ void DumpDisc() {
       }
     }
 	
-    if( steps == 1 ) {
-      k_tbl->KernelIOWrite(fd, &xfer0, 0x800); // only write one sector
-      crc32_update(&ctx, &xfer0, 0x800);
+    const void *data = steps == 1 ? xfer0 : xfer1;
+    int bytes = steps * 0x800;
+    ret = k_tbl->KernelIOWrite(fd, data, bytes);
+    if( ret != bytes ) {
+      k_tbl->KernelIOClose(fd);
+      k_tbl->KernelIORemove(k_temptarget);
+      k_full_stage = 0;
+      k_error = ret < 0 ? ret : -1;
+      flag_dump_umd = ERROR;
+      return;
     }
-	
-    if( steps == 4 ) {
-      k_tbl->KernelIOWrite(fd, &xfer1, 0x2000);
-      crc32_update(&ctx, &xfer1, 0x2000);
-    }
-	
+    crc32_update(&ctx, data, bytes);
+    k_sectors_dumped += steps;
     lba += steps;
   }
-  k_tbl->KernelIOClose(fd);
-  
+  ret = k_tbl->KernelIOClose(fd);
+  if( ret < 0 || disc_removed ) {
+    k_tbl->KernelIORemove(k_temptarget);
+    k_full_stage = 0;
+    k_error = disc_removed ? -45 : ret;
+    flag_dump_umd = ERROR;
+    return;
+  }
+
   if( full_stage == 1 ) {
     k_full_crc32 = ctx.value;
     k_full_system_sectors = ENDSECTOR;
@@ -1110,45 +1184,6 @@ void DumpDisc() {
   
   k_crc32 = crc32_final(&ctx);
   
-  /// set file timestamp(s)    TODO timezone?!
-  if( pvd_VolumeCreationDateTime[0] != 0) {
-    char temp[16] = {0};
-    ScePspDateTime pvd_time;
-    sprintf(temp, "%c%c%c%c", pvd_VolumeCreationDateTime[0], pvd_VolumeCreationDateTime[1], pvd_VolumeCreationDateTime[2], pvd_VolumeCreationDateTime[3]);
-    pvd_time.year = atoi(temp);
-    sprintf(temp, "%c%c", pvd_VolumeCreationDateTime[4], pvd_VolumeCreationDateTime[5]);
-    pvd_time.month = atoi(temp);
-    sprintf(temp, "%c%c", pvd_VolumeCreationDateTime[6], pvd_VolumeCreationDateTime[7]);
-    pvd_time.day = atoi(temp);
-    sprintf(temp, "%c%c", pvd_VolumeCreationDateTime[8], pvd_VolumeCreationDateTime[9]);
-    pvd_time.hour = atoi(temp);
-    sprintf(temp, "%c%c", pvd_VolumeCreationDateTime[10], pvd_VolumeCreationDateTime[11]);
-    pvd_time.minute = atoi(temp);
-    sprintf(temp, "%c%c", pvd_VolumeCreationDateTime[12], pvd_VolumeCreationDateTime[13]);
-    pvd_time.second = atoi(temp);
-    pvd_time.microsecond = 0;
-    #ifdef DEBUG
-    sprintf(debugbuffer1, "Setting time.. %d", pvd_time.year); 
-    #endif
-    
-    SceIoStat stats;
-    ret = k_tbl->KernelIOGetStat(k_temptarget, &stats);
-    #ifdef DEBUG
-    sprintf(debugbuffer2, "sceIoGetstat 0x%08x", ret); 
-    #endif
-    stats.sce_st_mtime = pvd_time;
-    stats.sce_st_ctime = pvd_time;
-    #define SCE_CST_CT 0x0008 // creation
-    #define SCE_CST_AT 0x0010 // access
-    #define SCE_CST_MT 0x0020 // modifiy
-    ret = k_tbl->KernelIOChstat(k_temptarget, &stats, SCE_CST_CT);
-    ret = k_tbl->KernelIOChstat(k_temptarget, &stats, SCE_CST_MT); 
-    #ifdef DEBUG
-    sprintf(debugbuffer3, "sceIoChstat 0x%08x", ret);
-    #endif
-
-  }
-
   /// rename "UMD9660.part" to final "xyz.iso" name (TODO - JP/CHINESE/RU etc chars)
   // (The text encoding for PARAM.SFO files is UTF-16 Little-Endian.)
   
@@ -1179,6 +1214,10 @@ void DumpDisc() {
   if( k_media_format_version && k_first_lba ) // repair
     flag_patch_spock9 = UNPATCH;
   
+  if( flag_read_pvd == DONE )
+    memcpy(k_dump_pvd_created, pvd_VolumeCreationDateTime, sizeof(k_dump_pvd_created));
+  else
+    memset(k_dump_pvd_created, 0, sizeof(k_dump_pvd_created));
   flag_dump_umd = DONE;
 }
 
@@ -1223,8 +1262,21 @@ void Reset() {
 
   ClearDiscInfo();
   removePath("extracted");
-  flag_dump_umd = flag_dump_pfi = flag_dump_mki = flag_patch_spock9 = NOTRUN;
+  flag_dump_umd = flag_dump_pfi = flag_dump_mki = NOTRUN;
   flag_reset = DONE;
+}
+
+static void ResetAfterDiscRemoval(void) {
+  if( spock9_user_volume_patched ) {
+    flag_patch_spock9 = UNPATCH;
+    PatchSpock9();
+  } else {
+    // Drop a USER-volume request that has not yet been applied.
+    flag_patch_spock9 = NOTRUN;
+  }
+  FullDumpAbort();
+  Reset();
+  disc_removed = 0;
 }
   
 
@@ -1552,8 +1604,8 @@ static u8 UC2_106[]  = {
 
       // These requests only save existing metadata to the Memory Stick.
       if( flag_dump_pvd == START ) DumpPVD();
-      if( flag_dump_pfi == START ) DumpPfi();
-      if( flag_dump_mki == START ) DumpMki();
+      if( flag_dump_pfi == START ) DumpPfi(0);
+      if( flag_dump_mki == START ) DumpMki(0);
 
       if( umd_resume_done != resume ) {
         if( umd_resume_request == resume ) {
@@ -1569,7 +1621,9 @@ static u8 UC2_106[]  = {
       }
 
       if( !umd_suspending && umd_resume_generation == resume ) {
-        if( flag_reset == START ) Reset();
+        if( disc_removed ) ResetAfterDiscRemoval();
+        else if( flag_patch_spock9 == UNPATCH ) PatchSpock9();
+        else if( flag_reset == START ) Reset();
         else if( flag_getinfo == START ) GetDiscInfo();
         else if( flag_validate == START ) ValidateUMD();
         else if( flag_read_mki == START ) ReadMki();
@@ -1578,8 +1632,7 @@ static u8 UC2_106[]  = {
         else if( flag_read_spk == START ) ReadSpock45();
         else if( flag_content == START ) GetContent();
         else if( flag_dump_umd == START ) DumpDisc();
-        else if( flag_patch_spock9 == START || flag_patch_spock9 == PATCH ||
-                 flag_patch_spock9 == UNPATCH ) PatchSpock9();
+        else if( flag_patch_spock9 == START || flag_patch_spock9 == PATCH ) PatchSpock9();
       }
       _sceKernelDelayThread(1000); // wait
    }

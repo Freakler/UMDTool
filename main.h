@@ -24,7 +24,8 @@ enum { // for flags
    INPROGRESS,
    ABORT,
    ERROR,
-   DONE
+   DONE,
+   DISC_MISMATCH
 };
 
 enum { 
@@ -108,7 +109,7 @@ int OnDumpSuccess(int enter);
 int OnDumpAborted(int enter);
 int OnDumpFailed(int enter);
 
-void PrepareDumpLog(const char *elapsed_time);
+void PrepareDumpLog(const char *elapsed_time, int timestamp_result);
 int OnSaveDumpLog(void *param);
 
 int OnMediaShowMore(void *param);
