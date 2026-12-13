@@ -698,6 +698,17 @@ void ReadPVD() {
   flag_read_pvd = DONE;
 }
 
+void SanitizeDumpFilename(char *name) {
+   char *out = name;
+   for( const unsigned char *in = (const unsigned char *)name; *in; ++in ) {
+      if( *in >= 0x20 && *in != 0x7F && !strchr("\"*/:<>?\\|", *in) )
+         *out++ = *in;
+   }
+   while( out > name && (out[-1] == ' ' || out[-1] == '.') )
+      --out;
+   *out = 0;
+}
+
 void DumpPVD() {
   flag_dump_pvd = INPROGRESS;
   
@@ -710,6 +721,7 @@ void DumpPVD() {
       sprintf(pvdtarget, k_media_format_version ? (k_first_lba ? "ms0:/%s_%s_PVD_vol1.bin" : "ms0:/%s_%s_PVD_vol0.bin") : "ms0:/%s_PVD.bin", k_pvd_titleid, k_pvd_key); 
     } else sprintf(pvdtarget, k_media_format_version ? (k_first_lba ? "ms0:/PVD_vol1.bin" : "ms0:/PVD_vol0.bin") : "ms0:/PVD.bin"); 
       
+    SanitizeDumpFilename(pvdtarget + sizeof("ms0:/") - 1);
     fd = k_tbl->KernelIOOpen(pvdtarget, PSP_O_CREAT | PSP_O_WRONLY, 0777);
     if (fd >= 0) {
       k_tbl->KernelIOWrite(fd, k_pvd, 0x800); // 0x800 is umd_sector_size
@@ -821,17 +833,23 @@ void ReadMki() {
    flag_read_mki = ERROR;
 }
 
+void FormatDiscMetadataPath(char *target, size_t size, const char *suffix, int preservation) {
+   if( preservation || (flag_sfo == DONE && k_targetname[0] != 0) ) {
+      snprintf(target, size, "%s%s_%s.bin", k_targetpath, k_targetname, suffix);
+   } else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 ) {
+      snprintf(target, size, "%s%s_%s_%s.bin", k_targetpath, k_pvd_titleid, k_pvd_key, suffix);
+      SanitizeDumpFilename(target + strlen(k_targetpath));
+   } else {
+      snprintf(target, size, "ms0:/ISO/UMD9660_%s.bin", suffix);
+   }
+}
+
 static int SaveDiscMetadata(const void *data, int size, const char *suffix, int preservation) {
    k_tbl->KernelIOMkdir("ms0:/ISO", 0777);
    k_tbl->KernelIOMkdir("ms0:/ISO/VIDEO", 0777);
 
    char *target = k_metadata_dump_path;
-   if( preservation || (flag_sfo == DONE && k_targetname[0] != 0) )
-      snprintf(target, sizeof(k_metadata_dump_path), "%s%s_%s.bin", k_targetpath, k_targetname, suffix);
-   else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 )
-      snprintf(target, sizeof(k_metadata_dump_path), "%s%s_%s_%s.bin", k_targetpath, k_pvd_titleid, k_pvd_key, suffix);
-   else
-      snprintf(target, sizeof(k_metadata_dump_path), "ms0:/ISO/UMD9660_%s.bin", suffix);
+   FormatDiscMetadataPath(target, sizeof(k_metadata_dump_path), suffix, preservation);
 
    SceUID fd = k_tbl->KernelIOOpen(target, PSP_O_CREAT | PSP_O_WRONLY | PSP_O_TRUNC, 0777);
    if( fd < 0 )

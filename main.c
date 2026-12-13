@@ -56,6 +56,8 @@ extern unsigned char k_DKI[], k_MKI[], k_PFI[], k_spk1[], k_spk4[], k_spk5[];
 extern char k_targetpath[], k_targetname[], k_target[], k_temptarget[], k_metadata_dump_path[];
 extern unsigned char k_dump_pvd_created[17], k_dump_log_pvd[2][2048];
 extern void CaptureDumpLogPvd(void);
+extern void SanitizeDumpFilename(char *name);
+extern void FormatDiscMetadataPath(char *target, size_t size, const char *suffix, int preservation);
 extern char k_pvd[], k_pvd_date[], k_pvd_datetime[], k_pvd_titleid[], k_pvd_key[], k_pvd_cat[];
 extern unsigned k_crc32;
 
@@ -134,7 +136,7 @@ static int (*triangle_action_handler)(void *);
 
 /////////////////////////////////////////////////////////////////////////////
 
-PSP_MODULE_INFO("UMDTool", 0, 1, 2); // string name, int user_or_kernel, int version_major, int version_minor
+PSP_MODULE_INFO("UMDTool", 0, 1, 3); // string name, int user_or_kernel, int version_major, int version_minor
 PSP_MAIN_THREAD_ATTR(0);
 
 
@@ -376,8 +378,11 @@ void GenerateTarget() {
          sprintf(k_targetname, "%s", k_pvd_titleid);
          removeChar(k_targetname, ' '); // remove WhiteSpaces from Title
       } else sprintf(k_targetname, "UMD9660"); // last resort   
-   } 
-   
+   }
+
+   SanitizeDumpFilename(k_targetname);
+   if( !k_targetname[0] )
+      strcpy(k_targetname, "UMD9660");
 }
 
 char *PrintKeyCategory(unsigned char byte) { // "translate" the MKI / DKI byte
@@ -1506,15 +1511,9 @@ void DumpMenu_Mki(int page) {
    
    summary_status = STATUS_UMD;
    
-   char mkitarget[1024] = {0};
-   if( flag_sfo == DONE && k_targetname[0] != 0 ) { // SFO info
-      sprintf(mkitarget, "%s%s_MKI.bin", k_targetpath, k_targetname);
+   char mkitarget[1024];
+   FormatDiscMetadataPath(mkitarget, sizeof(mkitarget), "MKI", 0);
 
-   } else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 ) { // fallback PVD info
-      sprintf(mkitarget, "%s%s_%s_MKI.bin", k_targetpath, k_pvd_titleid, k_pvd_key);
-
-   } else sprintf(mkitarget, "ms0:/ISO/UMD9660_MKI.bin"); // fallback default
-	  
    if( page == 0 ) {
 	   
       /// File
@@ -1566,15 +1565,9 @@ void DumpMenu_Pfi(int page) {
    
    summary_status = STATUS_UMD;
    
-   char pfitarget[1024] = {0};
-   if( flag_sfo == DONE && k_targetname[0] != 0 ) { // SFO info
-      sprintf(pfitarget, "%s%s_PFI.bin", k_targetpath, k_targetname);
+   char pfitarget[1024];
+   FormatDiscMetadataPath(pfitarget, sizeof(pfitarget), "PFI", 0);
 
-   } else if( flag_read_pvd == DONE && k_pvd_titleid[0] != 0 ) { // fallback PVD info
-      sprintf(pfitarget, "%s%s_%s_PFI.bin", k_targetpath, k_pvd_titleid, k_pvd_key);
-
-   } else sprintf(pfitarget, "ms0:/ISO/UMD9660_PFI.bin"); // fallback default
-	  
    if( page == 0 ) {
 	   
       /// File
